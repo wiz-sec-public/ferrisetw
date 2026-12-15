@@ -168,6 +168,16 @@ impl<'schema, 'record> Parser<'schema, 'record> {
                     return Ok(self.record.pointer_size());
                 }
 
+                // Per TDH SDK rules, counted strings are always sized by their 2-byte
+                // byte-length prefix and ignore EVENT_PROPERTY_INFO.length.
+                if matches!(
+                    in_type,
+                    TdhInType::InTypeCountedString | TdhInType::InTypeCountedAnsiString
+                ) {
+                    let payload = counted_string_payload(remaining_user_buffer)?;
+                    return Ok(2 + payload.len());
+                }
+
                 let prop_len = match length {
                     PropertyLength::Length(l) => l,
                     PropertyLength::Index(_) => {
@@ -209,6 +219,9 @@ impl<'schema, 'record> Parser<'schema, 'record> {
                             l += 2;
                         }
                         return Ok(l);
+                    }
+                    TdhInType::InTypeGuid => {
+                        return Ok(std::mem::size_of::<GUID>());
                     }
                     _ => (),
                 }
@@ -435,11 +448,49 @@ impl_try_parse_primitive_array!(i32);
 impl_try_parse_primitive_array!(u64);
 impl_try_parse_primitive_array!(i64);
 
+fn counted_string_payload(buffer: &[u8]) -> ParserResult<&[u8]> {
+    let Some(len_bytes) = buffer.get(..2) else {
+        return Err(ParserError::PropertyError(
+            "counted string does not have length".into(),
+        ));
+    };
+    let byte_len = u16::from_le_bytes(len_bytes.try_into()?) as usize;
+    let Some(payload) = buffer.get(2..2 + byte_len) else {
+        return Err(ParserError::PropertyError(
+            "invalid counted string length".into(),
+        ));
+    };
+    Ok(payload)
+}
+
+fn decode_utf16le_lossy(bytes: &[u8]) -> String {
+    // Strip a single trailing UTF-16LE NUL terminator when present.
+    let payload = bytes.strip_suffix(&[0, 0]).unwrap_or(bytes);
+    let units = payload
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| u16::from_le_bytes(chunk));
+    std::char::decode_utf16(units)
+        .map(|res| res.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+}
+
+fn format_guid_lowercase(guid: GUID) -> String {
+    let [d0, d1, d2, d3, d4, d5, d6, d7] = guid.data4;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        guid.data1, guid.data2, guid.data3, d0, d1, d2, d3, d4, d5, d6, d7
+    )
+}
+
 /// The `String` impl of the `TryParse` trait should be used to retrieve the following [TdhInTypes]:
 ///
 /// * InTypeUnicodeString
 /// * InTypeAnsiString
 /// * InTypeCountedString
+/// * InTypeCountedAnsiString
+/// * InTypeSid
 /// * InTypeGuid
 ///
 /// On success a `String` with the with the data from the `name` property will be returned
@@ -473,27 +524,7 @@ impl private::TryParse<String> for Parser<'_, '_> {
                         ));
                     }
 
-                    // std::slice::from_raw_parts requires a pointer to be aligned, but we can't
-                    // guarantee that the buffer is aligned. In testing, I found that the buffer
-                    // is in fact never aligned appropriately, so a cheap workaround is to copy
-                    // the buffer into a new Vec<u16> and use that as the source for the slice
-                    // until we can find a better solution.
-                    let mut aligned_buffer = Vec::with_capacity(prop_slice.buffer.len() / 2);
-                    for chunk in prop_slice.buffer.chunks_exact(2) {
-                        let part = u16::from_ne_bytes([chunk[0], chunk[1]]);
-                        aligned_buffer.push(part);
-                    }
-
-                    let mut wide = aligned_buffer.as_slice();
-
-                    match wide.last() {
-                        // remove the null terminator from the slice
-                        Some(c) if c == &0 => wide = &wide[..wide.len() - 1],
-                        _ => (),
-                    }
-
-                    // Decode UTF-16 to String
-                    Ok(widestring::decode_utf16_lossy(wide.iter().copied()).collect::<String>())
+                    Ok(decode_utf16le_lossy(prop_slice.buffer))
                 }
                 TdhInType::InTypeAnsiString => {
                     let string = std::str::from_utf8(prop_slice.buffer)?;
@@ -504,28 +535,23 @@ impl private::TryParse<String> for Parser<'_, '_> {
                         sddl::convert_sid_to_string(prop_slice.buffer.as_ptr() as *const _)?;
                     Ok(string)
                 }
-                TdhInType::InTypeCountedString => Err(ParserError::InvalidType),
+                TdhInType::InTypeCountedString => {
+                    let payload = counted_string_payload(prop_slice.buffer)?;
+                    if payload.len() % 2 != 0 {
+                        return Err(ParserError::PropertyError(
+                            "odd length in bytes for a counted wide string".into(),
+                        ));
+                    }
+                    Ok(decode_utf16le_lossy(payload))
+                }
                 TdhInType::InTypeCountedAnsiString => {
-                    if prop_slice.buffer.len() < 2 {
-                        return Err(ParserError::PropertyError(
-                            "counted string does not have length".into(),
-                        ));
-                    }
-                    let str_length = u16::from_le_bytes(
-                        prop_slice.buffer[..std::mem::size_of::<u16>()]
-                            .try_into()
-                            .unwrap(),
-                    ) as usize;
-                    if prop_slice.buffer[std::mem::size_of::<u16>()..].len() < str_length {
-                        return Err(ParserError::PropertyError(
-                            "invalid counted string length".into(),
-                        ));
-                    }
-                    let string = std::str::from_utf8(
-                        &prop_slice.buffer
-                            [std::mem::size_of::<u16>()..std::mem::size_of::<u16>() + str_length],
-                    )?;
+                    let payload = counted_string_payload(prop_slice.buffer)?;
+                    let string = std::str::from_utf8(payload)?;
                     Ok(string.to_string())
+                }
+                TdhInType::InTypeGuid => {
+                    let guid = parse_guid(prop_slice.buffer)?;
+                    Ok(format_guid_lowercase(guid))
                 }
                 _ => Err(ParserError::InvalidType),
             },
@@ -808,6 +834,9 @@ mod test {
         assert_eq!(parsed_guid, expected);
         assert_eq!(parsed_guid.data3, 0xdef0);
 
+        let parsed_str: String = parser.try_parse("ActivityGuid").unwrap();
+        assert_eq!(parsed_str, "12345678-9abc-def0-1234-56789abcdef0");
+
         let short_props = vec![Property {
             name: "BadGuid".to_owned(),
             flags: PropertyFlags::default(),
@@ -822,6 +851,121 @@ mod test {
         assert!(matches!(
             short_parser.try_parse::<GUID>("BadGuid"),
             Err(ParserError::LengthMismatch)
+        ));
+        assert!(matches!(
+            short_parser.try_parse::<String>("BadGuid"),
+            Err(ParserError::LengthMismatch)
+        ));
+    }
+
+    fn encode_counted_utf16(text: &str, with_trailing_nul: bool) -> Vec<u8> {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        if with_trailing_nul {
+            wide.push(0);
+        }
+        let byte_len = (wide.len() * 2) as u16;
+        let mut buf = Vec::with_capacity(2 + byte_len as usize);
+        buf.extend_from_slice(&byte_len.to_le_bytes());
+        for unit in wide {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn test_counted_utf16_string_and_trailing_nul() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&encode_counted_utf16("Hello", false));
+        data.extend_from_slice(&encode_counted_utf16("World", true));
+        data.extend_from_slice(&encode_counted_utf16("", false));
+        data.extend_from_slice(&7u32.to_ne_bytes());
+
+        let props = vec![
+            Property {
+                name: "First".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeCountedString,
+                    out_type: TdhOutType::OutTypeString,
+                    // Non-zero metadata length must be ignored in favor of the 2-byte prefix.
+                    length: PropertyLength::Length(99),
+                },
+            },
+            Property {
+                name: "Second".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeCountedString,
+                    out_type: TdhOutType::OutTypeString,
+                    length: PropertyLength::Length(0),
+                },
+            },
+            Property {
+                name: "Empty".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeCountedString,
+                    out_type: TdhOutType::OutTypeString,
+                    length: PropertyLength::Length(0),
+                },
+            },
+            Property {
+                name: "Tail".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeUInt32,
+                    out_type: TdhOutType::OutTypeUInt32,
+                    length: PropertyLength::Length(4),
+                },
+            },
+        ];
+
+        let record = make_record(&data);
+        let parser = make_parser(&record, &props);
+
+        assert_eq!(parser.try_parse::<String>("First").unwrap(), "Hello");
+        assert_eq!(parser.try_parse::<String>("Second").unwrap(), "World");
+        assert_eq!(parser.try_parse::<String>("Empty").unwrap(), "");
+        assert_eq!(parser.try_parse::<u32>("Tail").unwrap(), 7);
+    }
+
+    #[test]
+    fn test_counted_utf16_string_rejects_malformed_buffers() {
+        let prop_var = vec![Property {
+            name: "Text".to_owned(),
+            flags: PropertyFlags::default(),
+            info: PropertyInfo::Value {
+                in_type: TdhInType::InTypeCountedString,
+                out_type: TdhOutType::OutTypeString,
+                length: PropertyLength::Length(0),
+            },
+        }];
+
+        // Odd byte length (3 bytes)
+        let odd_buf = [3u8, 0, b'a', 0, b'b'];
+        let odd_record = make_record(&odd_buf);
+        let odd_parser = make_parser(&odd_record, &prop_var);
+        assert!(matches!(
+            odd_parser.try_parse::<String>("Text"),
+            Err(ParserError::PropertyError(_))
+        ));
+
+        // Length prefix exceeds buffer bounds
+        let oob_buf = [20u8, 0, b'a', 0];
+        let oob_record = make_record(&oob_buf);
+        let oob_parser = make_parser(&oob_record, &prop_var);
+        assert!(matches!(
+            oob_parser.try_parse::<String>("Text"),
+            Err(ParserError::PropertyError(_))
+        ));
+
+        // Buffer shorter than 2-byte length prefix
+        let short_buf = [0u8; 1];
+        let short_record = make_record(&short_buf);
+        let short_parser = make_parser(&short_record, &prop_var);
+        assert!(matches!(
+            short_parser.try_parse::<String>("Text"),
+            Err(ParserError::PropertyError(_))
         ));
     }
 }

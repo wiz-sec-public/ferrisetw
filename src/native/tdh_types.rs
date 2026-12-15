@@ -126,7 +126,13 @@ impl Property {
         };
 
         let out_type = FromPrimitive::from_u16(ot).unwrap_or(TdhOutType::OutTypeNull);
-        let in_type = FromPrimitive::from_u16(it).unwrap_or(TdhInType::InTypeNull);
+        // Normalize Windows 10 1809+ manifest counted-string types (22/23) onto the
+        // equivalent counted-string variants so parser and callers handle both wire forms.
+        let in_type = match Etw::_TDH_IN_TYPE(it as i32) {
+            Etw::TDH_INTYPE_MANIFEST_COUNTEDSTRING => TdhInType::InTypeCountedString,
+            Etw::TDH_INTYPE_MANIFEST_COUNTEDANSISTRING => TdhInType::InTypeCountedAnsiString,
+            _ => FromPrimitive::from_u16(it).unwrap_or(TdhInType::InTypeNull),
+        };
 
         match count {
             Some(c) => Property {
@@ -298,5 +304,24 @@ mod test {
             Property::new("Scalar".to_owned(), &scalar).info,
             PropertyInfo::Value { .. }
         ));
+
+        // Windows 10 1809+ manifest counted-string types normalize onto counted variants.
+        for (raw_in, expected) in [
+            (
+                Etw::TDH_INTYPE_MANIFEST_COUNTEDSTRING.0 as u16,
+                TdhInType::InTypeCountedString,
+            ),
+            (
+                Etw::TDH_INTYPE_MANIFEST_COUNTEDANSISTRING.0 as u16,
+                TdhInType::InTypeCountedAnsiString,
+            ),
+        ] {
+            let mut raw = Etw::EVENT_PROPERTY_INFO::default();
+            raw.Anonymous1.nonStructType.InType = raw_in;
+            assert!(matches!(
+                Property::new("Counted".to_owned(), &raw).info,
+                PropertyInfo::Value { in_type, .. } if in_type == expected
+            ));
+        }
     }
 }
