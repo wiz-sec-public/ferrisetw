@@ -252,6 +252,7 @@ impl<'schema, 'record> Parser<'schema, 'record> {
 
                 Ok(tdh::property_size(self.record, &property.name)? as usize)
             }
+            PropertyInfo::Unsupported => Err(ParserError::InvalidType),
         }
     }
 
@@ -710,3 +711,73 @@ impl private::TryParse<Vec<u8>> for Parser<'_, '_> {
 
 // TODO: Implement SocketAddress
 // TODO: Study if we can use primitive types for HexInt64, HexInt32 and Pointer
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::native::tdh_types::PropertyFlags;
+    use windows::Win32::System::Diagnostics::Etw::EVENT_RECORD;
+
+    fn make_record(user_data: &[u8]) -> EventRecord {
+        EventRecord(EVENT_RECORD {
+            UserData: user_data.as_ptr() as *mut std::ffi::c_void,
+            UserDataLength: user_data.len() as u16,
+            ..Default::default()
+        })
+    }
+
+    fn make_parser<'a>(record: &'a EventRecord, properties: &'a [Property]) -> Parser<'a, 'a> {
+        Parser {
+            properties,
+            record,
+            cache: Mutex::new(CachedSlices::default()),
+        }
+    }
+
+    #[test]
+    fn test_scalar_before_unsupported_struct_still_parses() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&42u32.to_ne_bytes());
+        data.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        data.extend_from_slice(&99u32.to_ne_bytes());
+
+        let props = vec![
+            Property {
+                name: "Before".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeUInt32,
+                    out_type: TdhOutType::OutTypeUInt32,
+                    length: PropertyLength::Length(4),
+                },
+            },
+            Property {
+                name: "StructField".to_owned(),
+                flags: PropertyFlags::PROPERTY_STRUCT,
+                info: PropertyInfo::Unsupported,
+            },
+            Property {
+                name: "After".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeUInt32,
+                    out_type: TdhOutType::OutTypeUInt32,
+                    length: PropertyLength::Length(4),
+                },
+            },
+        ];
+
+        let record = make_record(&data);
+        let parser = make_parser(&record, &props);
+
+        assert_eq!(parser.try_parse::<u32>("Before").unwrap(), 42);
+        assert!(matches!(
+            parser.try_parse::<Vec<u8>>("StructField"),
+            Err(ParserError::InvalidType)
+        ));
+        assert!(matches!(
+            parser.try_parse::<u32>("After"),
+            Err(ParserError::InvalidType)
+        ));
+    }
+}

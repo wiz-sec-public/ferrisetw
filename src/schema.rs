@@ -3,8 +3,11 @@
 //! This module contains the means needed to interact with the Schema of an ETW event
 use crate::native::etw_types::DecodingSource;
 use crate::native::tdh::TraceEventInfo;
-use crate::native::tdh_types::{Property, PropertyError};
 use once_cell::sync::OnceCell;
+
+pub use crate::native::tdh_types::{
+    Property, PropertyCount, PropertyFlags, PropertyInfo, PropertyLength, TdhInType, TdhOutType,
+};
 
 /// A schema suitable for parsing a given kind of event.
 ///
@@ -14,7 +17,7 @@ use once_cell::sync::OnceCell;
 /// with a few info parsed (and cached) out of it
 pub struct Schema {
     te_info: TraceEventInfo,
-    cached_properties: OnceCell<Result<Vec<Property>, PropertyError>>,
+    cached_properties: OnceCell<Vec<Property>>,
 }
 
 impl Schema {
@@ -94,32 +97,15 @@ impl Schema {
         self.te_info.opcode_name()
     }
 
-    /// Parses the list of properties of the wrapped `TRACE_EVENT_INFO`
+    /// Parses the top-level properties of the wrapped `TRACE_EVENT_INFO`.
     ///
-    /// This is parsed on first call, and cached for later use
-    pub(crate) fn properties(&self) -> &[Property] {
-        match self.try_properties() {
-            Err(PropertyError::UnimplementedType(_)) => {
-                log::error!("Unable to list properties: a type is not implemented");
-                &[]
-            }
-            Ok(p) => p,
-        }
-    }
-
-    pub(crate) fn try_properties(&self) -> Result<&[Property], PropertyError> {
-        let cache = self.cached_properties.get_or_init(|| {
-            let mut cache = Vec::new();
-            for property in self.te_info.properties() {
-                cache.push(property?)
-            }
-            Ok(cache)
-        });
-
-        match cache {
-            Err(e) => Err(e.clone()),
-            Ok(cache) => Ok(cache.as_slice()),
-        }
+    /// This is parsed on first call and cached for later use. Unsupported
+    /// properties such as structures or custom schemas are represented as
+    /// [`PropertyInfo::Unsupported`] rather than hiding earlier scalar fields.
+    pub fn properties(&self) -> &[Property] {
+        self.cached_properties
+            .get_or_init(|| self.te_info.properties().collect())
+            .as_slice()
     }
 }
 
