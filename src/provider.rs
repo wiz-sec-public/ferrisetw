@@ -11,6 +11,13 @@ use windows::core::GUID;
 pub(crate) mod event_filter;
 pub use event_filter::EventFilter;
 
+mod payload_filter;
+pub use payload_filter::{
+    compile_manifest_payload_filters, AggregatedPayloadFilter, CompiledPayloadFilters,
+    EventPayloadClauses, EventVersion, PayloadClause, PayloadFilterError, PayloadOp,
+    PayloadPredicate, SkippedEventVersion,
+};
+
 pub use crate::native::tdh::enumerate_manifest_provider_events;
 pub use windows::Win32::System::Diagnostics::Etw::EVENT_DESCRIPTOR;
 
