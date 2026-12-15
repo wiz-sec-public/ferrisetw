@@ -13,12 +13,12 @@ use windows::Win32::System::Diagnostics::Etw::{
 /// Some filters are not effective prior to Windows 8.1 ([source](https://learn.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor#remarks))
 #[derive(Debug)]
 pub enum EventFilter {
-    /// Filter by PID.
+    /// Filter by PID (`EVENT_FILTER_TYPE_PID`).
     /// This is only effective on kernel mode logger session.
     /// TODO: even for `KernelTrace`, this does not seem to work.
     ///       Maybe there's a distinction between "a trace run in kernel-mode" and a "System trace"?
     ///       See <https://github.com/n4r1b/ferrisetw/issues/51>
-    ByPids(Vec<u16>),
+    ByPids(Vec<u32>),
     /// Filter by ETW Event ID.
     ByEventIds(Vec<u16>),
     // TODO: see https://docs.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor
@@ -99,36 +99,21 @@ impl EventFilterDescriptor {
         Ok(s)
     }
 
-    /// Build a new instance that will filter by PIDs.
+    /// Build a new instance that will filter by 32-bit PIDs (`ULONG`).
     ///
     /// Returns an `Err` in case the allocation failed, or if either zero or too many filter items were given
-    pub fn try_new_by_process_ids(pids: &[u16]) -> Result<Self, Box<dyn Error>> {
+    pub fn try_new_by_process_ids(pids: &[u32]) -> Result<Self, Box<dyn Error>> {
         if pids.len() > MAX_EVENT_FILTER_PID_COUNT as usize {
             // See https://docs.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor
             return Err("Too many PIDs are filtered".into());
         }
 
-        let data_size = std::mem::size_of_val(pids); // PIDs are WORD, i.e. 16bits
+        let data_size = std::mem::size_of_val(pids); // PIDs are ULONG (32-bit)
+        let s = Self::try_new::<u32>(data_size, EVENT_FILTER_TYPE_PID)?;
 
-        let mut s = Self::try_new::<u16>(data_size, EVENT_FILTER_TYPE_PID)?;
-
-        if pids.is_empty() {
-            s.data = std::ptr::null_mut();
-        } else {
-            let mut p = s.data.cast::<u16>();
-            for pid in pids {
-                unsafe {
-                    *p = *pid;
-                };
-
-                p = unsafe {
-                    // Safety:
-                    // * both the starting and resulting pointer are within the same allocated object
-                    //   (except for the very last item, but that will not be written to)
-                    // * thus, the offset is smaller than an isize
-                    p.offset(1)
-                };
-            }
+        unsafe {
+            // Safety: `s.data` was allocated for `pids.len()` `u32` elements with `u32` alignment.
+            std::ptr::copy_nonoverlapping(pids.as_ptr(), s.data.cast::<u32>(), pids.len());
         }
 
         Ok(s)
@@ -157,5 +142,23 @@ impl Drop for EventFilterDescriptor {
             // * layout is th one that was used to allocate that block of memory
             std::alloc::dealloc(self.data, self.layout);
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_by_pids_encodes_u32_values() {
+        let pids = vec![4u32, 1234, 0x0001_2345];
+        let desc = EventFilter::ByPids(pids.clone())
+            .to_event_filter_descriptor()
+            .expect("valid PID filter");
+        let raw = desc.as_event_filter_descriptor();
+        assert_eq!(raw.Type, EVENT_FILTER_TYPE_PID);
+        assert_eq!(raw.Size, (pids.len() * std::mem::size_of::<u32>()) as u32);
+        let decoded = unsafe { std::slice::from_raw_parts(raw.Ptr as *const u32, pids.len()) };
+        assert_eq!(decoded, pids.as_slice());
     }
 }
