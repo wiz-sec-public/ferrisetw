@@ -38,6 +38,8 @@ pub enum EvntraceNativeError {
     InvalidHandle,
     /// Represents an ERROR_ALREADY_EXISTS
     AlreadyExist,
+    /// Represents an invalid event filter configuration
+    InvalidFilter(String),
     /// Represents an standard IO Error
     IoError(std::io::Error),
 }
@@ -240,11 +242,24 @@ pub(crate) fn enable_provider(
     match filter_invalid_control_handle(control_handle) {
         None => Err(EvntraceNativeError::InvalidHandle),
         Some(handle) => {
-            let owned_event_filter_descriptors: Vec<EventFilterDescriptor> = provider
-                .filters()
-                .iter()
-                .filter_map(|filter| filter.to_event_filter_descriptor().ok()) // Silently ignoring invalid filters (basically, empty ones)
-                .collect();
+            // Build and deduplicate filter descriptors; EnableTraceEx2 allows each
+            // filter Type at most once and dropping an invalid filter would widen
+            // delivery to unfiltered events.
+            let mut owned_event_filter_descriptors: Vec<EventFilterDescriptor> =
+                Vec::with_capacity(provider.filters().len());
+            let mut seen_filter_types = HashSet::with_capacity(provider.filters().len());
+            for filter in provider.filters() {
+                let descriptor = filter
+                    .to_event_filter_descriptor()
+                    .map_err(|err| EvntraceNativeError::InvalidFilter(err.to_string()))?;
+                let filter_type = descriptor.as_event_filter_descriptor().Type;
+                if !seen_filter_types.insert(filter_type) {
+                    return Err(EvntraceNativeError::InvalidFilter(format!(
+                        "duplicate event filter type {filter_type:#x}"
+                    )));
+                }
+                owned_event_filter_descriptors.push(descriptor);
+            }
 
             let parameters = EnableTraceParameters::create(
                 provider.guid(),
@@ -401,4 +416,39 @@ pub(crate) fn query_info(class: TraceInformation, buf: &mut [u8]) -> EvntraceNat
     result.map_err(|err| {
         EvntraceNativeError::IoError(std::io::Error::from_raw_os_error(err.code().0))
     })
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::provider::EventFilter;
+
+    #[test]
+    fn test_enable_provider_rejects_invalid_and_duplicate_filters() {
+        let too_many_ids: Vec<u16> = (0..65).collect();
+        let provider = Provider::by_guid("22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716")
+            .add_filter(EventFilter::ByEventIds(too_many_ids))
+            .build();
+        assert!(matches!(
+            enable_provider(ControlHandle { Value: 1 }, &provider),
+            Err(EvntraceNativeError::InvalidFilter(_))
+        ));
+
+        let empty_ids = Provider::by_guid("22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716")
+            .add_filter(EventFilter::ByEventIds(Vec::new()))
+            .build();
+        assert!(matches!(
+            enable_provider(ControlHandle { Value: 1 }, &empty_ids),
+            Err(EvntraceNativeError::InvalidFilter(_))
+        ));
+
+        let duplicate_types = Provider::by_guid("22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716")
+            .add_filter(EventFilter::ByEventIds(vec![1]))
+            .add_filter(EventFilter::ByEventIds(vec![2]))
+            .build();
+        assert!(matches!(
+            enable_provider(ControlHandle { Value: 1 }, &duplicate_types),
+            Err(EvntraceNativeError::InvalidFilter(_))
+        ));
+    }
 }
