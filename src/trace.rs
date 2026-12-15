@@ -36,12 +36,21 @@ const KERNEL_LOGGER_NAME: &str = "NT Kernel Logger";
 const SYSTEM_TRACE_CONTROL_GUID: &str = "9e814aad-3204-11d2-9a82-006008a86939";
 const EVENT_TRACE_SYSTEM_LOGGER_MODE: u32 = 0x02000000;
 
+/// Per-provider enable error returned by [`TraceBuilder::start_best_effort`].
+#[derive(Debug)]
+pub struct ProviderEnableError {
+    pub provider_guid: GUID,
+    pub error: crate::native::EvntraceNativeError,
+}
+
 /// Trace module errors
 #[derive(Debug)]
 pub enum TraceError {
     InvalidTraceName,
     /// Wrapper over an internal [EvntraceNativeError](crate::native::EvntraceNativeError)
     EtwNativeError(crate::native::EvntraceNativeError),
+    /// Every configured provider failed to enable in [`TraceBuilder::start_best_effort`].
+    AllProvidersFailed(Vec<ProviderEnableError>),
 }
 
 impl From<crate::native::EvntraceNativeError> for TraceError {
@@ -544,20 +553,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
         self
     }
 
-    /// Build the `UserTrace` and start the trace session
-    ///
-    /// Internally, this calls the `StartTraceW`, `EnableTraceEx2` and `OpenTraceW`.
-    ///
-    /// To start receiving events, you'll still have to call either:
-    /// * Worst option: `process()` on the returned `T`. This will block the current thread until the trace is stopped.<br/>
-    ///   This means you'll probably want to call this on a spawned thread, where the `T` must be moved to. This will prevent you from re-using it from the another thread.<br/>
-    ///   This means you will not be able to explicitly stop the trace, because you'll no longer have a `T` to drop or to call `stop` on. The trace will stop when the program exits, or when the ETW API hits an error.<br/>
-    /// * Most powerful option: `T::process_from_handle()` with the returned [`TraceHandle`].<br/>
-    ///   This will block, so this also has to be run in a spawned thread. But, as this does not "consume" the `T`, you'll be able to call `stop` on it (or to drop it) to explicitly close the trace. Stopping a trace will make the `process` function return.
-    /// * Easiest option: [`TraceBuilder::start_and_process()`].<br/>
-    ///   This convenience function spawns a thread for you, call [`TraceBuilder::start`] on the trace, and returns immediately.<br/>
-    ///   This option returns a `T`, so you can explicitly stop the trace, but there is no way to get the status code of the ProcessTrace API.
-    pub fn start(self) -> TraceResult<(T, TraceHandle)> {
+    fn start_session(self) -> TraceResult<(StartedSessionGuard, RealTimeCallbackData)> {
         // Prepare a wide version of the trace name
         let trace_wide_name = U16CString::from_str_truncate(self.name);
         let mut trace_wide_vec = trace_wide_name.into_vec();
@@ -593,16 +589,34 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
             flags,
         )?;
         let session = StartedSessionGuard::new(trace_wide_name, full_properties, control_handle);
+        Ok((session, self.rt_callback_data))
+    }
+
+    /// Build the `UserTrace` and start the trace session
+    ///
+    /// Internally, this calls the `StartTraceW`, `EnableTraceEx2` and `OpenTraceW`.
+    ///
+    /// To start receiving events, you'll still have to call either:
+    /// * Worst option: `process()` on the returned `T`. This will block the current thread until the trace is stopped.<br/>
+    ///   This means you'll probably want to call this on a spawned thread, where the `T` must be moved to. This will prevent you from re-using it from the another thread.<br/>
+    ///   This means you will not be able to explicitly stop the trace, because you'll no longer have a `T` to drop or to call `stop` on. The trace will stop when the program exits, or when the ETW API hits an error.<br/>
+    /// * Most powerful option: `T::process_from_handle()` with the returned [`TraceHandle`].<br/>
+    ///   This will block, so this also has to be run in a spawned thread. But, as this does not "consume" the `T`, you'll be able to call `stop` on it (or to drop it) to explicitly close the trace. Stopping a trace will make the `process` function return.
+    /// * Easiest option: [`TraceBuilder::start_and_process()`].<br/>
+    ///   This convenience function spawns a thread for you, call [`TraceBuilder::start`] on the trace, and returns immediately.<br/>
+    ///   This option returns a `T`, so you can explicitly stop the trace, but there is no way to get the status code of the ProcessTrace API.
+    pub fn start(self) -> TraceResult<(T, TraceHandle)> {
+        let (session, rt_callback_data) = self.start_session()?;
 
         // TODO: For kernel traces, implement enable_provider function for providers that require call to TraceSetInformation with extended PERFINFO_GROUPMASK
 
         if T::TRACE_KIND == private::TraceKind::User {
-            for prov in self.rt_callback_data.providers() {
+            for prov in rt_callback_data.providers() {
                 enable_provider(session.control_handle(), prov)?;
             }
         }
 
-        session.open_and_build(self.rt_callback_data)
+        session.open_and_build(rt_callback_data)
     }
 
     /// Convenience method that calls [`TraceBuilder::start`] then `process`
@@ -616,6 +630,45 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
         std::thread::spawn(move || UserTrace::process_from_handle(trace_handle));
 
         Ok(trace)
+    }
+}
+
+impl TraceBuilder<UserTrace> {
+    /// Build the `UserTrace` and start the session, returning per-provider enable failures
+    /// instead of aborting when at least one provider succeeds.
+    ///
+    /// Providers that fail `EnableTraceEx2` or filter construction are omitted from the active
+    /// callback list and returned as [`ProviderEnableError`] entries. If every configured
+    /// provider fails to enable, the started session is stopped and
+    /// [`TraceError::AllProvidersFailed`] is returned with all provider errors.
+    pub fn start_best_effort(
+        self,
+    ) -> TraceResult<(UserTrace, TraceHandle, Vec<ProviderEnableError>)> {
+        // Start the session under the rollback guard before attempting per-provider enables.
+        let (session, mut rt_callback_data) = self.start_session()?;
+        let had_providers = !rt_callback_data.providers().is_empty();
+        let control_handle = session.control_handle();
+
+        // Retain only providers that enable cleanly and collect each failure with its GUID.
+        let mut failed_providers = Vec::new();
+        rt_callback_data.retain_providers(|prov| match enable_provider(control_handle, prov) {
+            Ok(()) => true,
+            Err(error) => {
+                failed_providers.push(ProviderEnableError {
+                    provider_guid: prov.guid(),
+                    error,
+                });
+                false
+            }
+        });
+
+        // Abort and roll back the session when every configured provider failed to enable.
+        if had_providers && rt_callback_data.providers().is_empty() {
+            return Err(TraceError::AllProvidersFailed(failed_providers));
+        }
+
+        let (trace, trace_handle) = session.open_and_build(rt_callback_data)?;
+        Ok((trace, trace_handle, failed_providers))
     }
 }
 
