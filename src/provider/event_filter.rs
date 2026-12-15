@@ -4,8 +4,8 @@ use std::error::Error;
 use windows::Win32::Foundation::BOOLEAN;
 use windows::Win32::System::Diagnostics::Etw::{
     EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_EVENT_ID, EVENT_FILTER_TYPE_EVENT_ID,
-    EVENT_FILTER_TYPE_PID, MAX_EVENT_FILTER_DATA_SIZE, MAX_EVENT_FILTER_EVENT_ID_COUNT,
-    MAX_EVENT_FILTER_PID_COUNT,
+    EVENT_FILTER_TYPE_EXECUTABLE_NAME, EVENT_FILTER_TYPE_PID, MAX_EVENT_FILTER_DATA_SIZE,
+    MAX_EVENT_FILTER_EVENT_ID_COUNT, MAX_EVENT_FILTER_PID_COUNT,
 };
 
 /// Specifies how this provider will filter its events
@@ -21,6 +21,11 @@ pub enum EventFilter {
     ByPids(Vec<u32>),
     /// Filter by ETW Event ID.
     ByEventIds(Vec<u16>),
+    /// Filter by executable file names (`EVENT_FILTER_TYPE_EXECUTABLE_NAME`).
+    ///
+    /// Entries are joined with `;` and encoded as a NUL-terminated UTF-16 string
+    /// up to `MAX_EVENT_FILTER_DATA_SIZE` (1024) bytes.
+    ByExecutableNames(Vec<String>),
     // TODO: see https://docs.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor
     //       and https://docs.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enabletraceex2#remarks
     //       other filter types are possible
@@ -33,6 +38,9 @@ impl EventFilter {
         match self {
             EventFilter::ByPids(pids) => EventFilterDescriptor::try_new_by_process_ids(pids),
             EventFilter::ByEventIds(ids) => EventFilterDescriptor::try_new_by_event_ids(ids),
+            EventFilter::ByExecutableNames(names) => {
+                EventFilterDescriptor::try_new_by_executable_names(names)
+            }
         }
     }
 }
@@ -119,6 +127,51 @@ impl EventFilterDescriptor {
         Ok(s)
     }
 
+    /// Build a new instance that will filter by executable file names.
+    ///
+    /// Joins names with `;` and stores them as a NUL-terminated UTF-16LE buffer.
+    /// Returns an `Err` if the list is empty, any entry is empty or contains `;` or `\0`,
+    /// or the encoded buffer exceeds `MAX_EVENT_FILTER_DATA_SIZE` (1024 bytes).
+    pub fn try_new_by_executable_names(names: &[String]) -> Result<Self, Box<dyn Error>> {
+        if names.is_empty() {
+            return Err("Executable name filter must not be empty".into());
+        }
+
+        // Encode incrementally into a bounded buffer, reserving 1 code unit for the trailing NUL.
+        let max_code_units = MAX_EVENT_FILTER_DATA_SIZE as usize / std::mem::size_of::<u16>();
+        let mut utf16 = Vec::new();
+        for (idx, name) in names.iter().enumerate() {
+            if name.is_empty() {
+                return Err("Executable name entry must not be empty".into());
+            }
+            if idx > 0 {
+                if utf16.len() + 1 >= max_code_units {
+                    return Err("Exceeded filter size limits".into());
+                }
+                utf16.push(b';' as u16);
+            }
+            for unit in name.encode_utf16() {
+                if unit == b';' as u16 || unit == 0 {
+                    return Err("Executable name entry contains invalid character".into());
+                }
+                if utf16.len() + 1 >= max_code_units {
+                    return Err("Exceeded filter size limits".into());
+                }
+                utf16.push(unit);
+            }
+        }
+        utf16.push(0);
+
+        let data_size = utf16.len() * std::mem::size_of::<u16>();
+        let s = Self::try_new::<u16>(data_size, EVENT_FILTER_TYPE_EXECUTABLE_NAME)?;
+        unsafe {
+            // Safety: `s.data` was allocated for `utf16.len()` `u16` elements with `u16` alignment.
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), s.data.cast::<u16>(), utf16.len());
+        }
+
+        Ok(s)
+    }
+
     /// Returns the EVENT_FILTER_DESCRIPTOR from this [`EventFilterDescriptor`]
     ///
     /// # Safety
@@ -160,5 +213,30 @@ mod test {
         assert_eq!(raw.Size, (pids.len() * std::mem::size_of::<u32>()) as u32);
         let decoded = unsafe { std::slice::from_raw_parts(raw.Ptr as *const u32, pids.len()) };
         assert_eq!(decoded, pids.as_slice());
+    }
+
+    #[test]
+    fn test_by_executable_names_valid_encoding() {
+        let filter = EventFilter::ByExecutableNames(vec!["foo.exe".into(), "bar.exe".into()]);
+        let desc = filter
+            .to_event_filter_descriptor()
+            .expect("valid executable name filter");
+        let raw = desc.as_event_filter_descriptor();
+        assert_eq!(raw.Type, EVENT_FILTER_TYPE_EXECUTABLE_NAME);
+
+        let expected: Vec<u16> = "foo.exe;bar.exe"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        assert_eq!(raw.Size, (expected.len() * 2) as u32);
+        let decoded = unsafe { std::slice::from_raw_parts(raw.Ptr as *const u16, expected.len()) };
+        assert_eq!(decoded, expected.as_slice());
+
+        assert!(EventFilter::ByExecutableNames(vec!["a;b.exe".into()])
+            .to_event_filter_descriptor()
+            .is_err());
+        assert!(EventFilter::ByExecutableNames(vec!["a".repeat(600)])
+            .to_event_filter_descriptor()
+            .is_err());
     }
 }
