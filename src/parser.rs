@@ -189,7 +189,14 @@ impl<'schema, 'record> Parser<'schema, 'record> {
                 };
 
                 if prop_len > 0 {
-                    return Ok(prop_len as usize);
+                    // Per tdh.h, non-zero EVENT_PROPERTY_INFO.length on TDH_INTYPE_UNICODESTRING
+                    // counts WCHARs rather than bytes.
+                    let byte_len = if in_type == TdhInType::InTypeUnicodeString {
+                        (prop_len as usize) * std::mem::size_of::<u16>()
+                    } else {
+                        prop_len as usize
+                    };
+                    return Ok(byte_len);
                 }
 
                 // Length is not set. We'll have to ask TDH for the right length.
@@ -239,7 +246,13 @@ impl<'schema, 'record> Parser<'schema, 'record> {
                     self.record.pointer_size()
                 } else {
                     match length {
-                        PropertyLength::Length(l) => l as usize,
+                        PropertyLength::Length(l) => {
+                            if in_type == TdhInType::InTypeUnicodeString {
+                                (l as usize) * std::mem::size_of::<u16>()
+                            } else {
+                                l as usize
+                            }
+                        }
                         PropertyLength::Index(_) => {
                             // TODO optimize to cache the lookup, the problem is here this is called under an
                             // exclusive mutex, so attempting to extract and cache a related property will
@@ -464,16 +477,16 @@ fn counted_string_payload(buffer: &[u8]) -> ParserResult<&[u8]> {
 }
 
 fn decode_utf16le_lossy(bytes: &[u8]) -> String {
-    // Strip a single trailing UTF-16LE NUL terminator when present.
-    let payload = bytes.strip_suffix(&[0, 0]).unwrap_or(bytes);
-    let units = payload
+    let units = bytes
         .as_chunks::<2>()
         .0
         .iter()
         .map(|&chunk| u16::from_le_bytes(chunk));
-    std::char::decode_utf16(units)
+    let decoded: String = std::char::decode_utf16(units)
         .map(|res| res.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+        .collect();
+    // Strip trailing NUL terminator(s), including NUL padding in fixed-length WCHAR buffers.
+    decoded.trim_end_matches('\0').to_owned()
 }
 
 fn format_guid_lowercase(guid: GUID) -> String {
@@ -527,8 +540,8 @@ impl private::TryParse<String> for Parser<'_, '_> {
                     Ok(decode_utf16le_lossy(prop_slice.buffer))
                 }
                 TdhInType::InTypeAnsiString => {
-                    let string = std::str::from_utf8(prop_slice.buffer)?;
-                    Ok(string.trim_matches(char::default()).to_string())
+                    let decoded = String::from_utf8_lossy(prop_slice.buffer);
+                    Ok(decoded.trim_end_matches('\0').to_owned())
                 }
                 TdhInType::InTypeSid => {
                     let string =
@@ -546,8 +559,7 @@ impl private::TryParse<String> for Parser<'_, '_> {
                 }
                 TdhInType::InTypeCountedAnsiString => {
                     let payload = counted_string_payload(prop_slice.buffer)?;
-                    let string = std::str::from_utf8(payload)?;
-                    Ok(string.to_string())
+                    Ok(String::from_utf8_lossy(payload).into_owned())
                 }
                 TdhInType::InTypeGuid => {
                     let guid = parse_guid(prop_slice.buffer)?;
@@ -967,5 +979,97 @@ mod test {
             short_parser.try_parse::<String>("Text"),
             Err(ParserError::PropertyError(_))
         ));
+    }
+
+    #[test]
+    fn test_fixed_length_unicode_string_uses_wchar_count_and_strips_padding() {
+        let mut data = Vec::new();
+        // 4 WCHARs ("ABCD") with no NUL terminator = 8 bytes
+        for unit in "ABCD".encode_utf16() {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        // 4 WCHARs ("Hi\0\0") NUL-padded = 8 bytes
+        for unit in [b'H' as u16, b'i' as u16, 0u16, 0u16] {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        // Trailing u32 verifies byte offsets stayed aligned after both fixed-length wide strings
+        data.extend_from_slice(&0x1234_5678u32.to_ne_bytes());
+
+        let props = vec![
+            Property {
+                name: "FullHash".to_owned(),
+                flags: PropertyFlags::PROPERTY_PARAM_FIXED_LENGTH,
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeUnicodeString,
+                    out_type: TdhOutType::OutTypeString,
+                    length: PropertyLength::Length(4),
+                },
+            },
+            Property {
+                name: "Padded".to_owned(),
+                flags: PropertyFlags::PROPERTY_PARAM_FIXED_LENGTH,
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeUnicodeString,
+                    out_type: TdhOutType::OutTypeString,
+                    length: PropertyLength::Length(4),
+                },
+            },
+            Property {
+                name: "Tail".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeUInt32,
+                    out_type: TdhOutType::OutTypeUInt32,
+                    length: PropertyLength::Length(4),
+                },
+            },
+        ];
+
+        let record = make_record(&data);
+        let parser = make_parser(&record, &props);
+
+        assert_eq!(parser.try_parse::<String>("FullHash").unwrap(), "ABCD");
+        assert_eq!(parser.try_parse::<String>("Padded").unwrap(), "Hi");
+        assert_eq!(parser.try_parse::<u32>("Tail").unwrap(), 0x1234_5678);
+    }
+
+    #[test]
+    fn test_ansi_strings_decode_non_utf8_lossily() {
+        let mut data = Vec::new();
+        // NUL-terminated ANSI with Latin-1 byte 0xE9
+        data.extend_from_slice(&[b'c', b'a', b'f', 0xE9, 0x00]);
+        // Counted ANSI (2-byte LE length = 4) with non-UTF-8 byte 0xFF
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&[b'a', 0xFF, b'b', b'c']);
+
+        let props = vec![
+            Property {
+                name: "Ansi".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeAnsiString,
+                    out_type: TdhOutType::OutTypeString,
+                    length: PropertyLength::Length(0),
+                },
+            },
+            Property {
+                name: "CountedAnsi".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeCountedAnsiString,
+                    out_type: TdhOutType::OutTypeString,
+                    length: PropertyLength::Length(0),
+                },
+            },
+        ];
+
+        let record = make_record(&data);
+        let parser = make_parser(&record, &props);
+
+        assert_eq!(parser.try_parse::<String>("Ansi").unwrap(), "caf\u{FFFD}");
+        assert_eq!(
+            parser.try_parse::<String>("CountedAnsi").unwrap(),
+            "a\u{FFFD}bc"
+        );
     }
 }
