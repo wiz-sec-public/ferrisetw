@@ -222,7 +222,11 @@ pub(crate) fn open_trace(
     };
 
     if filter_invalid_trace_handles(trace_handle).is_none() {
-        Err(EvntraceNativeError::IoError(std::io::Error::last_os_error()))
+        // Capture GetLastError before touching UNIQUE_VALID_CONTEXTS so mutex
+        // acquisition cannot clobber the OpenTraceW failure code.
+        let err = std::io::Error::last_os_error();
+        UNIQUE_VALID_CONTEXTS.remove(log_file.context_ptr());
+        Err(EvntraceNativeError::IoError(err))
     } else {
         Ok(trace_handle)
     }

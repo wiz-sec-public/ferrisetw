@@ -420,6 +420,71 @@ impl private::PrivateTraceTrait for FileTrace {
     }
 }
 
+/// RAII guard that stops an already-started ETW session if provider enabling or `OpenTraceW` fails.
+struct StartedSessionGuard {
+    trace_wide_name: U16CString,
+    properties: EventTraceProperties,
+    control_handle: ControlHandle,
+    disarmed: bool,
+}
+
+impl StartedSessionGuard {
+    fn new(
+        trace_wide_name: U16CString,
+        properties: EventTraceProperties,
+        control_handle: ControlHandle,
+    ) -> Self {
+        Self {
+            trace_wide_name,
+            properties,
+            control_handle,
+            disarmed: false,
+        }
+    }
+
+    fn control_handle(&self) -> ControlHandle {
+        self.control_handle
+    }
+
+    fn open_and_build<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait>(
+        mut self,
+        rt_callback_data: RealTimeCallbackData,
+    ) -> TraceResult<(T, TraceHandle)> {
+        // Open the real-time consumer handle while the rollback guard remains armed.
+        let callback_data = Box::new(Arc::new(CallbackData::RealTime(rt_callback_data)));
+        let trace_handle = open_trace(
+            SubscriptionSource::RealTimeSession(self.trace_wide_name.clone()),
+            &callback_data,
+        )?;
+
+        // Transfer session ownership to the returned trace and disarm rollback.
+        self.disarmed = true;
+        Ok((
+            T::build(
+                self.properties,
+                self.control_handle,
+                trace_handle,
+                callback_data,
+            ),
+            trace_handle,
+        ))
+    }
+}
+
+impl Drop for StartedSessionGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            if let Err(err) = control_trace(
+                &mut self.properties,
+                self.control_handle,
+                Etw::EVENT_TRACE_CONTROL_STOP,
+            ) {
+                log::warn!("failed to stop started ETW session during rollback: {err:?}");
+            }
+        }
+    }
+}
+
 impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
     /// Define the trace name
     ///
@@ -527,25 +592,17 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
             &self.properties,
             flags,
         )?;
+        let session = StartedSessionGuard::new(trace_wide_name, full_properties, control_handle);
 
         // TODO: For kernel traces, implement enable_provider function for providers that require call to TraceSetInformation with extended PERFINFO_GROUPMASK
 
         if T::TRACE_KIND == private::TraceKind::User {
             for prov in self.rt_callback_data.providers() {
-                enable_provider(control_handle, prov)?;
+                enable_provider(session.control_handle(), prov)?;
             }
         }
 
-        let callback_data = Box::new(Arc::new(CallbackData::RealTime(self.rt_callback_data)));
-        let trace_handle = open_trace(
-            SubscriptionSource::RealTimeSession(trace_wide_name),
-            &callback_data,
-        )?;
-
-        Ok((
-            T::build(full_properties, control_handle, trace_handle, callback_data),
-            trace_handle,
-        ))
+        session.open_and_build(self.rt_callback_data)
     }
 
     /// Convenience method that calls [`TraceBuilder::start`] then `process`
