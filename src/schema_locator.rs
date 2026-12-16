@@ -1,6 +1,6 @@
 //! A way to cache and retrieve Schemas
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use windows::core::GUID;
@@ -9,6 +9,9 @@ use crate::native::etw_types::event_record::EventRecord;
 use crate::native::tdh;
 use crate::native::tdh::TraceEventInfo;
 use crate::schema::Schema;
+
+/// Default maximum number of schema entries cached by [`SchemaLocator`].
+const DEFAULT_MAX_CACHED_SCHEMAS: usize = 1024;
 
 /// Schema module errors
 #[derive(Debug)]
@@ -32,7 +35,7 @@ pub(crate) type SchemaResult<T> = Result<T, SchemaError>;
 /// From the [docs](https://docs.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_descriptor):
 /// > For manifest-based ETW, the combination Provider.DecodeGuid + Event.Id + Event.Version should uniquely identify an event,
 /// > i.e. all events with the same DecodeGuid, Id, and Version should have the same set of fields with no changes in field names, field types, or field ordering.
-#[derive(Debug, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 struct SchemaKey {
     provider: GUID,
     /// From the [docs](https://docs.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_descriptor): A 16-bit number used to identify manifest-based events
@@ -72,9 +75,56 @@ impl SchemaKey {
     }
 }
 
-/// Represents a cache of Schemas already located
+/// Fixed-capacity FIFO cache preventing unbounded schema cache growth on dynamic event names.
+struct BoundedSchemaCache<V> {
+    entries: HashMap<SchemaKey, V>,
+    insertion_order: VecDeque<SchemaKey>,
+    max_entries: usize,
+}
+
+impl<V> BoundedSchemaCache<V> {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            insertion_order: VecDeque::new(),
+            max_entries,
+        }
+    }
+
+    fn get(&self, key: &SchemaKey) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: SchemaKey, value: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+
+        // Update existing entries in place without duplicating FIFO queue slots.
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+
+        // Evict the oldest entry when full before recording the new key.
+        if self.entries.len() >= self.max_entries {
+            if let Some(oldest) = self.insertion_order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+
+        self.insertion_order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Represents a bounded cache of Schemas already located
 ///
-/// This cache is implemented as a [HashMap] where the key is a combination of the following elements
+/// This cache is implemented as a bounded [HashMap] where the key is a combination of the following elements
 /// of an [Event Record](https://docs.microsoft.com/en-us/windows/win32/api/evntcons/ns-evntcons-event_record)
 /// * EventHeader.ProviderId
 /// * EventHeader.EventDescriptor.Id
@@ -84,9 +134,14 @@ impl SchemaKey {
 ///
 /// Credits: [KrabsETW::schema_locator](https://github.com/microsoft/krabsetw/blob/master/krabs/krabs/schema_locator.hpp).
 /// See also the code of `SchemaKey` for more info
-#[derive(Default)]
 pub struct SchemaLocator {
-    schemas: Mutex<HashMap<SchemaKey, Arc<Schema>>>,
+    schemas: Mutex<BoundedSchemaCache<Arc<Schema>>>,
+}
+
+impl Default for SchemaLocator {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_CACHED_SCHEMAS)
+    }
 }
 
 impl std::fmt::Debug for SchemaLocator {
@@ -99,8 +154,12 @@ impl std::fmt::Debug for SchemaLocator {
 
 impl SchemaLocator {
     pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_capacity(max_entries: usize) -> Self {
         SchemaLocator {
-            schemas: Mutex::new(HashMap::new()),
+            schemas: Mutex::new(BoundedSchemaCache::with_capacity(max_entries)),
         }
     }
 
@@ -130,5 +189,38 @@ impl SchemaLocator {
                 Ok(new_schema)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use windows::Win32::System::Diagnostics::Etw::EVENT_RECORD;
+
+    fn make_event_record(event_id: u16) -> EventRecord {
+        let mut raw = EVENT_RECORD::default();
+        raw.EventHeader.ProviderId = GUID::from("00000000-0000-0000-0000-000000000002");
+        raw.EventHeader.EventDescriptor.Id = event_id;
+        raw.EventHeader.EventDescriptor.Version = 1;
+        EventRecord(raw)
+    }
+
+    #[test]
+    fn test_bounded_cache_evicts_oldest_entry() {
+        let mut cache = BoundedSchemaCache::with_capacity(2);
+        let k1 = SchemaKey::new(&make_event_record(1));
+        let k2 = SchemaKey::new(&make_event_record(2));
+        let k3 = SchemaKey::new(&make_event_record(3));
+
+        cache.insert(k1.clone(), 1u8);
+        cache.insert(k2.clone(), 2u8);
+        assert_eq!(cache.len(), 2);
+
+        // Inserting a third key evicts k1 (the oldest).
+        cache.insert(k3.clone(), 3u8);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&k1).is_none());
+        assert_eq!(cache.get(&k2), Some(&2));
+        assert_eq!(cache.get(&k3), Some(&3));
     }
 }
