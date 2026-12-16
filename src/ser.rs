@@ -248,14 +248,16 @@ impl serde::ser::Serialize for EventSer<'_, '_> {
         S: serde::Serializer,
     {
         let mut len: usize = 0;
-        let props = match self
-            .schema
-            .try_properties()
-            .map_err(serde::ser::Error::custom)
-        {
-            Err(e) if self.options.fail_unimplemented => return Err(e),
-            Ok(p) => p,
-            _ => &[],
+        let props = if self.options.fail_unimplemented {
+            self.schema.properties()
+        } else {
+            // The sequential parser cannot advance past an unsupported property,
+            // so serialize only the reachable prefix before the first one.
+            self.schema
+                .properties()
+                .split(|prop| matches!(prop.info, PropertyInfo::Unsupported))
+                .next()
+                .unwrap_or_default()
         };
 
         for prop in props {
@@ -280,6 +282,12 @@ impl serde::ser::Serialize for EventSer<'_, '_> {
                         return Err(serde::ser::Error::custom(format!(
                             "not implemented {} in_type: {:?} out_type: {:?} count: {:?}",
                             prop.name, in_type, out_type, count
+                        )));
+                    }
+                    PropertyInfo::Unsupported => {
+                        return Err(serde::ser::Error::custom(format!(
+                            "not implemented {} flags: {:?}",
+                            prop.name, prop.flags
                         )));
                     }
                 }
@@ -452,6 +460,7 @@ impl PropSerable for PropertyInfo {
                     _ => None, // TODO
                 }
             }
+            PropertyInfo::Unsupported => None,
         }
     }
 }

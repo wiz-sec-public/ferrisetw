@@ -13,21 +13,6 @@ use num_traits::FromPrimitive;
 
 use windows::Win32::System::Diagnostics::Etw;
 
-#[derive(Debug, Clone)]
-pub enum PropertyError {
-    /// Parsing complex types in properties is not supported in this crate
-    /// (yet? See <https://github.com/n4r1b/ferrisetw/issues/76>)
-    UnimplementedType(&'static str),
-}
-
-impl std::fmt::Display for PropertyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnimplementedType(s) => write!(f, "unimplemented type: {}", s),
-        }
-    }
-}
-
 /// Notes if the property count is a concrete length or an index into another property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropertyCount {
@@ -75,6 +60,8 @@ pub enum PropertyInfo {
         /// Number of elements.
         count: PropertyCount,
     },
+    /// Property type not supported by the parser (for example structures or custom schemas).
+    Unsupported,
 }
 
 impl Default for PropertyInfo {
@@ -98,67 +85,69 @@ pub struct Property {
     pub info: PropertyInfo,
 }
 
-#[doc(hidden)]
 impl Property {
-    pub fn new(name: String, property: &Etw::EVENT_PROPERTY_INFO) -> Result<Self, PropertyError> {
+    pub(crate) fn new(name: String, property: &Etw::EVENT_PROPERTY_INFO) -> Self {
         let flags = PropertyFlags::from(property.Flags);
 
-        if flags.contains(PropertyFlags::PROPERTY_STRUCT) {
-            Err(PropertyError::UnimplementedType("structure"))
-        } else if flags.contains(PropertyFlags::PROPERTY_HAS_CUSTOM_SCHEMA) {
-            Err(PropertyError::UnimplementedType("has custom schema"))
+        if flags
+            .intersects(PropertyFlags::PROPERTY_STRUCT | PropertyFlags::PROPERTY_HAS_CUSTOM_SCHEMA)
+        {
+            return Property {
+                name,
+                flags,
+                info: PropertyInfo::Unsupported,
+            };
+        }
+
+        // The property is a non-struct type. It makes sense to access these fields of the unions
+        let ot = unsafe { property.Anonymous1.nonStructType.OutType };
+        let it = unsafe { property.Anonymous1.nonStructType.InType };
+
+        let length = if flags.contains(PropertyFlags::PROPERTY_PARAM_LENGTH) {
+            // The property length is stored in another property, this is the index of that property
+            PropertyLength::Index(unsafe { property.Anonymous3.lengthPropertyIndex })
         } else {
-            // The property is a non-struct type. It makes sense to access these fields of the unions
-            let ot = unsafe { property.Anonymous1.nonStructType.OutType };
-            let it = unsafe { property.Anonymous1.nonStructType.InType };
+            // The property has no param for its length, it makes sense to access this field of the union
+            PropertyLength::Length(unsafe { property.Anonymous3.length })
+        };
 
-            let length = if flags.contains(PropertyFlags::PROPERTY_PARAM_LENGTH) {
-                // The property length is stored in another property, this is the index of that property
-                PropertyLength::Index(unsafe { property.Anonymous3.lengthPropertyIndex })
+        let count = if flags.contains(PropertyFlags::PROPERTY_PARAM_COUNT) {
+            // countPropertyIndex is a 0-based index into the event's properties, so 0 and 1 are valid.
+            Some(PropertyCount::Index(unsafe {
+                property.Anonymous2.countPropertyIndex
+            }))
+        } else {
+            let fixed_count = unsafe { property.Anonymous2.count };
+            if fixed_count > 1 || flags.contains(PropertyFlags::PROPERTY_PARAM_FIXED_COUNT) {
+                Some(PropertyCount::Count(fixed_count))
             } else {
-                // The property has no param for its length, it makes sense to access this field of the union
-                PropertyLength::Length(unsafe { property.Anonymous3.length })
-            };
-
-            let count = if flags.contains(PropertyFlags::PROPERTY_PARAM_COUNT) {
-                // countPropertyIndex is a 0-based index into the event's properties, so 0 and 1 are valid.
-                Some(PropertyCount::Index(unsafe {
-                    property.Anonymous2.countPropertyIndex
-                }))
-            } else {
-                let fixed_count = unsafe { property.Anonymous2.count };
-                if fixed_count > 1 || flags.contains(PropertyFlags::PROPERTY_PARAM_FIXED_COUNT) {
-                    Some(PropertyCount::Count(fixed_count))
-                } else {
-                    None
-                }
-            };
-
-            let out_type = FromPrimitive::from_u16(ot).unwrap_or(TdhOutType::OutTypeNull);
-
-            let in_type = FromPrimitive::from_u16(it).unwrap_or(TdhInType::InTypeNull);
-
-            match count {
-                Some(c) => Ok(Property {
-                    name,
-                    flags,
-                    info: PropertyInfo::Array {
-                        in_type,
-                        out_type,
-                        length,
-                        count: c,
-                    },
-                }),
-                None => Ok(Property {
-                    name,
-                    flags,
-                    info: PropertyInfo::Value {
-                        in_type,
-                        out_type,
-                        length,
-                    },
-                }),
+                None
             }
+        };
+
+        let out_type = FromPrimitive::from_u16(ot).unwrap_or(TdhOutType::OutTypeNull);
+        let in_type = FromPrimitive::from_u16(it).unwrap_or(TdhInType::InTypeNull);
+
+        match count {
+            Some(c) => Property {
+                name,
+                flags,
+                info: PropertyInfo::Array {
+                    in_type,
+                    out_type,
+                    length,
+                    count: c,
+                },
+            },
+            None => Property {
+                name,
+                flags,
+                info: PropertyInfo::Value {
+                    in_type,
+                    out_type,
+                    length,
+                },
+            },
         }
     }
 }
@@ -279,7 +268,7 @@ mod test {
             raw.Flags = Etw::PROPERTY_FLAGS(PropertyFlags::PROPERTY_PARAM_COUNT.bits() as i32);
             raw.Anonymous2.countPropertyIndex = idx;
 
-            let prop = Property::new("Items".to_owned(), &raw).unwrap();
+            let prop = Property::new("Items".to_owned(), &raw);
             assert!(matches!(
                 prop.info,
                 PropertyInfo::Array {
@@ -295,9 +284,7 @@ mod test {
             Etw::PROPERTY_FLAGS(PropertyFlags::PROPERTY_PARAM_FIXED_COUNT.bits() as i32);
         single_array.Anonymous2.count = 1;
         assert!(matches!(
-            Property::new("OneElemArray".to_owned(), &single_array)
-                .unwrap()
-                .info,
+            Property::new("OneElemArray".to_owned(), &single_array).info,
             PropertyInfo::Array {
                 count: PropertyCount::Count(1),
                 ..
@@ -308,7 +295,7 @@ mod test {
         let mut scalar = make_uint32_prop();
         scalar.Anonymous2.count = 1;
         assert!(matches!(
-            Property::new("Scalar".to_owned(), &scalar).unwrap().info,
+            Property::new("Scalar".to_owned(), &scalar).info,
             PropertyInfo::Value { .. }
         ));
     }

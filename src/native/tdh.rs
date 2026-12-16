@@ -191,7 +191,10 @@ pub struct PropertyIterator<'info> {
 
 impl<'info> PropertyIterator<'info> {
     fn new(te_info: &'info TraceEventInfo) -> Self {
-        let count = te_info.as_raw().PropertyCount;
+        // Struct members follow top-level properties in EventPropertyInfoArray
+        // and cannot be parsed on their own.
+        let raw = te_info.as_raw();
+        let count = raw.TopLevelPropertyCount.min(raw.PropertyCount);
         Self {
             next_index: 0,
             count,
@@ -201,7 +204,7 @@ impl<'info> PropertyIterator<'info> {
 }
 
 impl<'info> Iterator for PropertyIterator<'info> {
-    type Item = Result<Property, crate::native::tdh_types::PropertyError>;
+    type Item = Property;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.next_index == self.count {
