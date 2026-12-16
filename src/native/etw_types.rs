@@ -310,6 +310,35 @@ impl EventTraceProperties {
         s
     }
 
+    /// Create a zeroed instance sized for `ControlTraceW(..., EVENT_TRACE_CONTROL_QUERY)`.
+    ///
+    /// Allocates `TRACE_NAME_MAX_CHARS` (200) UTF-16 code units each for the logger and log-file
+    /// names, matching the rest of [`EventTraceProperties`].
+    pub(crate) fn new_for_query() -> Self {
+        let mut etw_trace_properties = Etw::EVENT_TRACE_PROPERTIES::default();
+        etw_trace_properties.Wnode.BufferSize = std::mem::size_of::<EventTraceProperties>() as u32;
+        etw_trace_properties.Wnode.Flags = Etw::WNODE_FLAG_TRACED_GUID;
+        etw_trace_properties.LoggerNameOffset =
+            offset_of!(EventTraceProperties, wide_trace_name) as u32;
+        etw_trace_properties.LogFileNameOffset =
+            offset_of!(EventTraceProperties, wide_etl_dump_file_path) as u32;
+
+        Self {
+            etw_trace_properties,
+            wide_trace_name: [0u16; TRACE_NAME_MAX_CHARS + 1],
+            wide_etl_dump_file_path: [0u16; TRACE_NAME_MAX_CHARS + 1],
+        }
+    }
+
+    pub(crate) fn session_stats(&self) -> crate::trace::TraceSessionStats {
+        crate::trace::TraceSessionStats {
+            events_lost: self.etw_trace_properties.EventsLost,
+            real_time_buffers_lost: self.etw_trace_properties.RealTimeBuffersLost,
+            buffers_written: self.etw_trace_properties.BuffersWritten,
+            number_of_buffers: self.etw_trace_properties.NumberOfBuffers,
+        }
+    }
+
     /// Gets a pointer to the wrapped [Etw::EVENT_TRACE_PROPERTIES]
     ///
     /// # Safety

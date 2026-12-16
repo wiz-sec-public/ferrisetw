@@ -694,6 +694,35 @@ impl Drop for FileTrace {
     }
 }
 
+/// Session buffer and lost-event statistics returned by
+/// `ControlTraceW(..., EVENT_TRACE_CONTROL_QUERY)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TraceSessionStats {
+    /// Number of events lost because no buffers were available.
+    pub events_lost: u32,
+    /// Number of real-time buffers lost because the consumer fell behind.
+    pub real_time_buffers_lost: u32,
+    /// Number of buffers written by the session.
+    pub buffers_written: u32,
+    /// Total number of buffers allocated for the session.
+    pub number_of_buffers: u32,
+}
+
+/// Query runtime buffer and lost-event statistics for a running trace session by name.
+///
+/// The internal `EVENT_TRACE_PROPERTIES` buffer accommodates session and log-file names up to
+/// `TRACE_NAME_MAX_CHARS` (200) UTF-16 code units.
+pub fn query_trace_stats_by_name(trace_name: &str) -> TraceResult<TraceSessionStats> {
+    if trace_name.is_empty() {
+        return Err(TraceError::InvalidTraceName);
+    }
+    let wide_name = U16CString::from_str(trace_name).map_err(|_| TraceError::InvalidTraceName)?;
+    let mut properties = EventTraceProperties::new_for_query();
+
+    control_trace_by_name(&mut properties, &wide_name, Etw::EVENT_TRACE_CONTROL_QUERY)?;
+    Ok(properties.session_stats())
+}
+
 /// Stop a trace given its name.
 ///
 /// This function is intended to close a trace you did not start yourself.
@@ -728,5 +757,32 @@ mod test {
         let trace_builder = UserTrace::new().enable(prov).enable(prov1);
 
         assert_eq!(trace_builder.rt_callback_data.providers().len(), 2);
+    }
+
+    #[test]
+    fn test_query_trace_stats_by_name_validation_and_missing_session() {
+        use crate::native::EvntraceNativeError;
+        use windows::Win32::Foundation::ERROR_WMI_INSTANCE_NOT_FOUND;
+
+        assert!(matches!(
+            query_trace_stats_by_name(""),
+            Err(TraceError::InvalidTraceName)
+        ));
+        assert!(matches!(
+            query_trace_stats_by_name("bad\0name"),
+            Err(TraceError::InvalidTraceName)
+        ));
+
+        let err = query_trace_stats_by_name("ferrisetw-nonexistent-session-for-unit-test")
+            .expect_err("nonexistent session should return ERROR_WMI_INSTANCE_NOT_FOUND");
+        assert!(
+            matches!(
+                err,
+                TraceError::EtwNativeError(EvntraceNativeError::IoError(ref io))
+                    if io.raw_os_error() == Some(ERROR_WMI_INSTANCE_NOT_FOUND.to_hresult().0)
+            ),
+            "expected ERROR_WMI_INSTANCE_NOT_FOUND, got {:?}",
+            err
+        );
     }
 }
