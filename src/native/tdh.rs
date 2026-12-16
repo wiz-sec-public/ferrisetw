@@ -13,8 +13,12 @@ use crate::native::tdh_types::Property;
 use crate::traits::*;
 use widestring::U16CStr;
 use windows::core::GUID;
-use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-use windows::Win32::System::Diagnostics::Etw::{self, EVENT_PROPERTY_INFO, TRACE_EVENT_INFO};
+use windows::Win32::Foundation::{
+    ERROR_EMPTY, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_SUCCESS,
+};
+use windows::Win32::System::Diagnostics::Etw::{
+    self, EVENT_DESCRIPTOR, EVENT_PROPERTY_INFO, PROVIDER_EVENT_INFO, TRACE_EVENT_INFO,
+};
 
 /// Tdh native module errors
 #[derive(Debug)]
@@ -276,4 +280,106 @@ pub fn property_size(event: &EventRecord, name: &str) -> TdhNativeResult<u32> {
     }
 
     Ok(property_size)
+}
+
+/// Upper bound on a single `TdhEnumerateManifestProviderEvents` output buffer (16 MiB).
+const MAX_MANIFEST_ENUM_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+// `Vec<u64>` provides 8-byte alignment, which matches `PROVIDER_EVENT_INFO` (contains `u64` Keyword).
+const _: () = assert!(std::mem::align_of::<PROVIDER_EVENT_INFO>() <= std::mem::align_of::<u64>());
+
+/// Enumerate all `EVENT_DESCRIPTOR` entries declared in a registered manifest provider.
+///
+/// Wraps `TdhEnumerateManifestProviderEvents` with bounded two-call buffer sizing.
+pub fn enumerate_manifest_provider_events(
+    provider_guid: GUID,
+) -> TdhNativeResult<Vec<EVENT_DESCRIPTOR>> {
+    let mut buffer_size: u32 = 0;
+
+    // Probe the required output size before allocating.
+    let status =
+        unsafe { Etw::TdhEnumerateManifestProviderEvents(&provider_guid, None, &mut buffer_size) };
+    if status == ERROR_EMPTY.0 || (status == ERROR_SUCCESS.0 && buffer_size == 0) {
+        return Ok(Vec::new());
+    }
+    if status != ERROR_INSUFFICIENT_BUFFER.0 {
+        return Err(TdhNativeError::IoError(std::io::Error::from_raw_os_error(
+            status as i32,
+        )));
+    }
+
+    // Retry briefly if the manifest buffer grows between probe and fetch.
+    const MAX_ATTEMPTS: usize = 3;
+    for _ in 0..MAX_ATTEMPTS {
+        let alloc_bytes = buffer_size as usize;
+        if alloc_bytes == 0 || alloc_bytes > MAX_MANIFEST_ENUM_BUFFER_BYTES {
+            return Err(TdhNativeError::AllocationError);
+        }
+
+        let word_count = alloc_bytes.div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; word_count];
+        let mut returned_size = (buf.len() * std::mem::size_of::<u64>()) as u32;
+
+        let status = unsafe {
+            Etw::TdhEnumerateManifestProviderEvents(
+                &provider_guid,
+                Some(buf.as_mut_ptr().cast::<PROVIDER_EVENT_INFO>()),
+                &mut returned_size,
+            )
+        };
+
+        if status == ERROR_INSUFFICIENT_BUFFER.0 {
+            buffer_size = returned_size;
+            continue;
+        }
+        if status == ERROR_EMPTY.0 {
+            return Ok(Vec::new());
+        }
+        if status != ERROR_SUCCESS.0 {
+            return Err(TdhNativeError::IoError(std::io::Error::from_raw_os_error(
+                status as i32,
+            )));
+        }
+
+        return extract_event_descriptors(&buf, returned_size as usize);
+    }
+
+    Err(TdhNativeError::IoError(std::io::Error::from_raw_os_error(
+        ERROR_INSUFFICIENT_BUFFER.0 as i32,
+    )))
+}
+
+fn extract_event_descriptors(
+    buf: &[u64],
+    filled_bytes: usize,
+) -> TdhNativeResult<Vec<EVENT_DESCRIPTOR>> {
+    let array_offset = offset_of!(PROVIDER_EVENT_INFO, EventDescriptorsArray);
+    let usable_bytes = filled_bytes.min(std::mem::size_of_val(buf));
+    if usable_bytes < array_offset {
+        return Err(TdhNativeError::IoError(std::io::Error::from_raw_os_error(
+            ERROR_INVALID_DATA.0 as i32,
+        )));
+    }
+
+    let info_ptr = buf.as_ptr().cast::<PROVIDER_EVENT_INFO>();
+    let count = unsafe { (*info_ptr).NumberOfEvents as usize };
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let required_bytes = count
+        .checked_mul(std::mem::size_of::<EVENT_DESCRIPTOR>())
+        .and_then(|bytes| array_offset.checked_add(bytes))
+        .ok_or(TdhNativeError::AllocationError)?;
+    if required_bytes > usable_bytes {
+        return Err(TdhNativeError::IoError(std::io::Error::from_raw_os_error(
+            ERROR_INVALID_DATA.0 as i32,
+        )));
+    }
+
+    // Use `addr_of!` on the flexible trailing array so we never form an undersized `[T; 1]` ref.
+    let descriptors_ptr =
+        unsafe { std::ptr::addr_of!((*info_ptr).EventDescriptorsArray) as *const EVENT_DESCRIPTOR };
+    let descriptors = unsafe { std::slice::from_raw_parts(descriptors_ptr, count) };
+    Ok(descriptors.to_vec())
 }

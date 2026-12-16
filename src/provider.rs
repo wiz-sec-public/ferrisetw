@@ -11,6 +11,9 @@ use windows::core::GUID;
 pub(crate) mod event_filter;
 pub use event_filter::EventFilter;
 
+pub use crate::native::tdh::enumerate_manifest_provider_events;
+pub use windows::Win32::System::Diagnostics::Etw::EVENT_DESCRIPTOR;
+
 pub mod kernel_providers;
 mod trace_flags;
 pub use trace_flags::TraceFlags;
