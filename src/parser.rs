@@ -534,6 +534,17 @@ impl private::TryParse<String> for Parser<'_, '_> {
     }
 }
 
+fn parse_guid(buffer: &[u8]) -> ParserResult<GUID> {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] =
+        buffer.try_into().map_err(|_| ParserError::LengthMismatch)?;
+    Ok(GUID {
+        data1: u32::from_le_bytes([b0, b1, b2, b3]),
+        data2: u16::from_le_bytes([b4, b5]),
+        data3: u16::from_le_bytes([b6, b7]),
+        data4: [b8, b9, b10, b11, b12, b13, b14, b15],
+    })
+}
+
 impl private::TryParse<GUID> for Parser<'_, '_> {
     fn try_parse_impl(&self, name: &str) -> Result<GUID, ParserError> {
         let prop_slice = self.find_property(name)?;
@@ -544,16 +555,7 @@ impl private::TryParse<GUID> for Parser<'_, '_> {
                     return Err(ParserError::InvalidType);
                 }
 
-                if prop_slice.buffer.len() != 16 {
-                    return Err(ParserError::LengthMismatch);
-                }
-
-                Ok(GUID {
-                    data1: u32::from_ne_bytes(prop_slice.buffer[0..4].try_into()?),
-                    data2: u16::from_ne_bytes(prop_slice.buffer[4..6].try_into()?),
-                    data3: u16::from_be_bytes(prop_slice.buffer[6..8].try_into()?),
-                    data4: prop_slice.buffer[8..].try_into()?,
-                })
+                parse_guid(prop_slice.buffer)
             }
             _ => Err(ParserError::InvalidType),
         }
@@ -778,6 +780,48 @@ mod test {
         assert!(matches!(
             parser.try_parse::<u32>("After"),
             Err(ParserError::InvalidType)
+        ));
+    }
+
+    #[test]
+    fn test_guid_endianness_round_trip() {
+        // Wire bytes for 12345678-9abc-def0-1234-56789abcdef0 (Data1..3 little-endian).
+        let raw: [u8; 16] = [
+            0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc,
+            0xde, 0xf0,
+        ];
+        let expected = GUID::from("12345678-9abc-def0-1234-56789abcdef0");
+        let props = vec![Property {
+            name: "ActivityGuid".to_owned(),
+            flags: PropertyFlags::default(),
+            info: PropertyInfo::Value {
+                in_type: TdhInType::InTypeGuid,
+                out_type: TdhOutType::OutTypeGuid,
+                length: PropertyLength::Length(16),
+            },
+        }];
+
+        let record = make_record(&raw);
+        let parser = make_parser(&record, &props);
+
+        let parsed_guid: GUID = parser.try_parse("ActivityGuid").unwrap();
+        assert_eq!(parsed_guid, expected);
+        assert_eq!(parsed_guid.data3, 0xdef0);
+
+        let short_props = vec![Property {
+            name: "BadGuid".to_owned(),
+            flags: PropertyFlags::default(),
+            info: PropertyInfo::Value {
+                in_type: TdhInType::InTypeGuid,
+                out_type: TdhOutType::OutTypeGuid,
+                length: PropertyLength::Length(8),
+            },
+        }];
+        let short_record = make_record(&raw[..8]);
+        let short_parser = make_parser(&short_record, &short_props);
+        assert!(matches!(
+            short_parser.try_parse::<GUID>("BadGuid"),
+            Err(ParserError::LengthMismatch)
         ));
     }
 }
