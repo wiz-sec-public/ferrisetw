@@ -544,6 +544,9 @@ impl private::TryParse<String> for Parser<'_, '_> {
                     Ok(decoded.trim_end_matches('\0').to_owned())
                 }
                 TdhInType::InTypeSid => {
+                    if !sddl::is_valid_sid_bytes(prop_slice.buffer) {
+                        return Err(ParserError::LengthMismatch);
+                    }
                     let string =
                         sddl::convert_sid_to_string(prop_slice.buffer.as_ptr() as *const _)?;
                     Ok(string)
