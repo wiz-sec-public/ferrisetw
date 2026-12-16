@@ -74,6 +74,10 @@ impl RealTimeCallbackData {
         &self.providers
     }
 
+    pub fn retain_providers<F: FnMut(&Provider) -> bool>(&mut self, f: F) {
+        self.providers.retain(f);
+    }
+
     /// How many events have been handled since this instance was created
     pub fn events_handled(&self) -> usize {
         self.events_handled.load(Ordering::Relaxed)
