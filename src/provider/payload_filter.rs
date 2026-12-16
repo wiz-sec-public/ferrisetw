@@ -163,6 +163,13 @@ impl AggregatedPayloadFilter {
     pub fn size(&self) -> u32 {
         self.descriptor.Size
     }
+
+    /// Returns a copy of the underlying `EVENT_FILTER_DESCRIPTOR`.
+    ///
+    /// Its `Ptr` remains valid while `self` is alive.
+    pub(crate) fn as_event_filter_descriptor(&self) -> Etw::EVENT_FILTER_DESCRIPTOR {
+        self.descriptor
+    }
 }
 
 impl Drop for AggregatedPayloadFilter {
@@ -664,5 +671,19 @@ mod test {
         );
         assert!(!compiled.accepted_event_versions.is_empty());
         assert!(agg.size() > 0 && agg.size() <= Etw::MAX_EVENT_FILTER_PAYLOAD_SIZE);
+
+        // Verify EventFilter::Payload shares ownership via Arc without double-freeing.
+        let shared = std::sync::Arc::new(agg);
+        let ef = crate::provider::EventFilter::Payload(std::sync::Arc::clone(&shared));
+        let efd = ef
+            .to_event_filter_descriptor()
+            .expect("payload filter descriptor");
+        let raw = efd.as_event_filter_descriptor();
+        assert_eq!(raw.Type, Etw::EVENT_FILTER_TYPE_PAYLOAD);
+        assert_eq!(raw.Size, shared.size());
+        assert_ne!(raw.Ptr, 0);
+        drop(efd);
+        drop(ef);
+        drop(shared);
     }
 }

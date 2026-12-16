@@ -1,5 +1,6 @@
 use std::alloc::Layout;
 use std::error::Error;
+use std::sync::Arc;
 
 use windows::Win32::Foundation::BOOLEAN;
 use windows::Win32::System::Diagnostics::Etw::{
@@ -7,6 +8,8 @@ use windows::Win32::System::Diagnostics::Etw::{
     EVENT_FILTER_TYPE_EXECUTABLE_NAME, EVENT_FILTER_TYPE_PID, MAX_EVENT_FILTER_DATA_SIZE,
     MAX_EVENT_FILTER_EVENT_ID_COUNT, MAX_EVENT_FILTER_PID_COUNT,
 };
+
+use crate::provider::payload_filter::AggregatedPayloadFilter;
 
 /// Specifies how this provider will filter its events
 ///
@@ -26,6 +29,8 @@ pub enum EventFilter {
     /// Entries are joined with `;` and encoded as a NUL-terminated UTF-16 string
     /// up to `MAX_EVENT_FILTER_DATA_SIZE` (1024) bytes.
     ByExecutableNames(Vec<String>),
+    /// Filter by compiled TDH event payload filter (`EVENT_FILTER_TYPE_PAYLOAD`).
+    Payload(Arc<AggregatedPayloadFilter>),
     // TODO: see https://docs.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor
     //       and https://docs.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enabletraceex2#remarks
     //       other filter types are possible
@@ -41,21 +46,20 @@ impl EventFilter {
             EventFilter::ByExecutableNames(names) => {
                 EventFilterDescriptor::try_new_by_executable_names(names)
             }
+            EventFilter::Payload(filter) => Ok(EventFilterDescriptor::Payload(Arc::clone(filter))),
         }
     }
 }
 
-/// Similar to windows' `EVENT_FILTER_DESCRIPTOR`, but with owned data
-///
-/// See [`Self::as_event_filter_descriptor`] to get a Windows-rs-compatible type
+/// Rust-allocated buffer backing a non-TDH `EVENT_FILTER_DESCRIPTOR`.
 #[derive(Debug)]
-pub struct EventFilterDescriptor {
+pub struct AllocFilterDescriptor {
     data: *mut u8,
     layout: Layout,
     ty: u32,
 }
 
-impl EventFilterDescriptor {
+impl AllocFilterDescriptor {
     /// Allocates a new instance, where the included data is `data_size` bytes, and is suitably aligned for type `T`
     fn try_new<T>(data_size: usize, ty: u32) -> Result<Self, Box<dyn Error>> {
         if data_size == 0 {
@@ -76,7 +80,29 @@ impl EventFilterDescriptor {
         }
         Ok(Self { data, layout, ty })
     }
+}
 
+impl Drop for AllocFilterDescriptor {
+    fn drop(&mut self) {
+        unsafe {
+            // Safety:
+            // * ptr is a block of memory currently allocated via alloc::alloc
+            // * layout is the one that was used to allocate that block of memory
+            std::alloc::dealloc(self.data, self.layout);
+        }
+    }
+}
+
+/// Similar to windows' `EVENT_FILTER_DESCRIPTOR`, but with owned data
+///
+/// See [`Self::as_event_filter_descriptor`] to get a Windows-rs-compatible type
+#[derive(Debug)]
+pub enum EventFilterDescriptor {
+    Alloc(AllocFilterDescriptor),
+    Payload(Arc<AggregatedPayloadFilter>),
+}
+
+impl EventFilterDescriptor {
     /// Build a new instance that will filter by event ID.
     ///
     /// Returns an `Err` in case the allocation failed, or if either zero or too many filter items were given
@@ -91,11 +117,14 @@ impl EventFilterDescriptor {
 
         let data_size = std::mem::size_of::<EVENT_FILTER_EVENT_ID>()
             + ((eids.len() - 1) * std::mem::size_of::<u16>());
-        let s = Self::try_new::<EVENT_FILTER_EVENT_ID>(data_size, EVENT_FILTER_TYPE_EVENT_ID)?;
+        let alloc = AllocFilterDescriptor::try_new::<EVENT_FILTER_EVENT_ID>(
+            data_size,
+            EVENT_FILTER_TYPE_EVENT_ID,
+        )?;
 
         // Populate header fields and the flexible trailing Events array via raw pointers
         // without creating references to uninitialized memory.
-        let p = s.data.cast::<EVENT_FILTER_EVENT_ID>();
+        let p = alloc.data.cast::<EVENT_FILTER_EVENT_ID>();
         unsafe {
             std::ptr::addr_of_mut!((*p).FilterIn).write(BOOLEAN(1));
             std::ptr::addr_of_mut!((*p).Reserved).write(0);
@@ -104,7 +133,7 @@ impl EventFilterDescriptor {
             std::ptr::copy_nonoverlapping(eids.as_ptr(), events_ptr, eids.len());
         }
 
-        Ok(s)
+        Ok(Self::Alloc(alloc))
     }
 
     /// Build a new instance that will filter by 32-bit PIDs (`ULONG`).
@@ -117,14 +146,14 @@ impl EventFilterDescriptor {
         }
 
         let data_size = std::mem::size_of_val(pids); // PIDs are ULONG (32-bit)
-        let s = Self::try_new::<u32>(data_size, EVENT_FILTER_TYPE_PID)?;
+        let alloc = AllocFilterDescriptor::try_new::<u32>(data_size, EVENT_FILTER_TYPE_PID)?;
 
         unsafe {
-            // Safety: `s.data` was allocated for `pids.len()` `u32` elements with `u32` alignment.
-            std::ptr::copy_nonoverlapping(pids.as_ptr(), s.data.cast::<u32>(), pids.len());
+            // Safety: `alloc.data` was allocated for `pids.len()` `u32` elements with `u32` alignment.
+            std::ptr::copy_nonoverlapping(pids.as_ptr(), alloc.data.cast::<u32>(), pids.len());
         }
 
-        Ok(s)
+        Ok(Self::Alloc(alloc))
     }
 
     /// Build a new instance that will filter by executable file names.
@@ -163,13 +192,14 @@ impl EventFilterDescriptor {
         utf16.push(0);
 
         let data_size = utf16.len() * std::mem::size_of::<u16>();
-        let s = Self::try_new::<u16>(data_size, EVENT_FILTER_TYPE_EXECUTABLE_NAME)?;
+        let alloc =
+            AllocFilterDescriptor::try_new::<u16>(data_size, EVENT_FILTER_TYPE_EXECUTABLE_NAME)?;
         unsafe {
-            // Safety: `s.data` was allocated for `utf16.len()` `u16` elements with `u16` alignment.
-            std::ptr::copy_nonoverlapping(utf16.as_ptr(), s.data.cast::<u16>(), utf16.len());
+            // Safety: `alloc.data` was allocated for `utf16.len()` `u16` elements with `u16` alignment.
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), alloc.data.cast::<u16>(), utf16.len());
         }
 
-        Ok(s)
+        Ok(Self::Alloc(alloc))
     }
 
     /// Returns the EVENT_FILTER_DESCRIPTOR from this [`EventFilterDescriptor`]
@@ -179,21 +209,13 @@ impl EventFilterDescriptor {
     /// This will often be fed to an unsafe Windows function (e.g. [EnableTraceEx2](https://docs.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enabletraceex2)).
     /// Note that this contains pointers to the current `EventFilterDescriptor`, that must remain valid until the called function is done.
     pub fn as_event_filter_descriptor(&self) -> EVENT_FILTER_DESCRIPTOR {
-        EVENT_FILTER_DESCRIPTOR {
-            Ptr: self.data as u64,
-            Size: self.layout.size() as u32,
-            Type: self.ty,
-        }
-    }
-}
-
-impl Drop for EventFilterDescriptor {
-    fn drop(&mut self) {
-        unsafe {
-            // Safety:
-            // * ptr is a block of memory currently allocated via alloc::alloc
-            // * layout is th one that was used to allocate that block of memory
-            std::alloc::dealloc(self.data, self.layout);
+        match self {
+            Self::Alloc(alloc) => EVENT_FILTER_DESCRIPTOR {
+                Ptr: alloc.data as u64,
+                Size: alloc.layout.size() as u32,
+                Type: alloc.ty,
+            },
+            Self::Payload(filter) => filter.as_event_filter_descriptor(),
         }
     }
 }
