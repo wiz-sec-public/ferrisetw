@@ -29,7 +29,7 @@ impl std::fmt::Display for PropertyError {
 }
 
 /// Notes if the property count is a concrete length or an index into another property.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropertyCount {
     Count(u16),
     Index(u16),
@@ -43,7 +43,7 @@ impl Default for PropertyCount {
 
 /// Notes if the property length is a concrete length or an index to another property
 /// which contains the length.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropertyLength {
     Length(u16),
     Index(u16),
@@ -121,20 +121,16 @@ impl Property {
             };
 
             let count = if flags.contains(PropertyFlags::PROPERTY_PARAM_COUNT) {
-                unsafe {
-                    if property.Anonymous2.countPropertyIndex > 1 {
-                        Some(PropertyCount::Index(property.Anonymous2.countPropertyIndex))
-                    } else {
-                        None
-                    }
-                }
+                // countPropertyIndex is a 0-based index into the event's properties, so 0 and 1 are valid.
+                Some(PropertyCount::Index(unsafe {
+                    property.Anonymous2.countPropertyIndex
+                }))
             } else {
-                unsafe {
-                    if property.Anonymous2.count > 1 {
-                        Some(PropertyCount::Count(property.Anonymous2.count))
-                    } else {
-                        None
-                    }
+                let fixed_count = unsafe { property.Anonymous2.count };
+                if fixed_count > 1 || flags.contains(PropertyFlags::PROPERTY_PARAM_FIXED_COUNT) {
+                    Some(PropertyCount::Count(fixed_count))
+                } else {
+                    None
                 }
             };
 
@@ -261,5 +257,59 @@ impl From<Etw::PROPERTY_FLAGS> for PropertyFlags {
         let flags: i32 = val.0;
         // Should be a safe cast
         PropertyFlags::from_bits_truncate(flags as u32)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn make_uint32_prop() -> Etw::EVENT_PROPERTY_INFO {
+        let mut info = Etw::EVENT_PROPERTY_INFO::default();
+        info.Anonymous1.nonStructType.InType = TdhInType::InTypeUInt32 as u16;
+        info.Anonymous1.nonStructType.OutType = TdhOutType::OutTypeUInt32 as u16;
+        info.Anonymous3.length = 4;
+        info
+    }
+
+    #[test]
+    fn test_array_count_classification() {
+        for idx in [0u16, 1u16, 3u16] {
+            let mut raw = make_uint32_prop();
+            raw.Flags = Etw::PROPERTY_FLAGS(PropertyFlags::PROPERTY_PARAM_COUNT.bits() as i32);
+            raw.Anonymous2.countPropertyIndex = idx;
+
+            let prop = Property::new("Items".to_owned(), &raw).unwrap();
+            assert!(matches!(
+                prop.info,
+                PropertyInfo::Array {
+                    count: PropertyCount::Index(c),
+                    ..
+                } if c == idx
+            ));
+        }
+
+        // Fixed single-element array with PROPERTY_PARAM_FIXED_COUNT must stay an Array.
+        let mut single_array = make_uint32_prop();
+        single_array.Flags =
+            Etw::PROPERTY_FLAGS(PropertyFlags::PROPERTY_PARAM_FIXED_COUNT.bits() as i32);
+        single_array.Anonymous2.count = 1;
+        assert!(matches!(
+            Property::new("OneElemArray".to_owned(), &single_array)
+                .unwrap()
+                .info,
+            PropertyInfo::Array {
+                count: PropertyCount::Count(1),
+                ..
+            }
+        ));
+
+        // Scalar with count == 1 and no fixed-count flag remains a Value.
+        let mut scalar = make_uint32_prop();
+        scalar.Anonymous2.count = 1;
+        assert!(matches!(
+            Property::new("Scalar".to_owned(), &scalar).unwrap().info,
+            PropertyInfo::Value { .. }
+        ));
     }
 }
