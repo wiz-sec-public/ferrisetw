@@ -220,6 +220,7 @@ pub enum TdhOutType {
     OutTypePort,
     OutTypeIpv4,
     OutTypeIpv6,
+    OutTypeSocketAddress,
     OutTypeWin32Error = 30,
     OutTypeNtStatus = 31,
     OutTypeHResult = 32,

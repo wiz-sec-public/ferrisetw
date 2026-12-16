@@ -13,7 +13,7 @@ use crate::property::PropertySlice;
 use crate::schema::Schema;
 use std::collections::HashMap;
 use std::convert::TryInto;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Mutex;
 use windows::core::GUID;
 
@@ -630,6 +630,65 @@ impl private::TryParse<IpAddr> for Parser<'_, '_> {
     }
 }
 
+// WinSock address family constants from ws2def.h.
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 23;
+const SOCKADDR_IN_LEN: usize = 16;
+const SOCKADDR_IN6_LEN: usize = 28;
+
+fn parse_socket_addr(buffer: &[u8]) -> ParserResult<SocketAddr> {
+    let family_bytes: [u8; 2] = buffer
+        .get(..2)
+        .ok_or(ParserError::LengthMismatch)?
+        .try_into()?;
+    let family = u16::from_le_bytes(family_bytes);
+
+    match family {
+        AF_INET => {
+            let [_, _, p0, p1, a0, a1, a2, a3, ..]: [u8; SOCKADDR_IN_LEN] = buffer
+                .get(..SOCKADDR_IN_LEN)
+                .ok_or(ParserError::LengthMismatch)?
+                .try_into()?;
+            let port = u16::from_be_bytes([p0, p1]);
+            Ok(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from([a0, a1, a2, a3]),
+                port,
+            )))
+        }
+        AF_INET6 => {
+            let [_, _, p0, p1, f0, f1, f2, f3, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, s0, s1, s2, s3]: [u8; SOCKADDR_IN6_LEN] = buffer
+                .get(..SOCKADDR_IN6_LEN)
+                .ok_or(ParserError::LengthMismatch)?
+                .try_into()?;
+            let port = u16::from_be_bytes([p0, p1]);
+            let flowinfo = u32::from_be_bytes([f0, f1, f2, f3]);
+            let addr = Ipv6Addr::from([
+                a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
+            ]);
+            let scope_id = u32::from_le_bytes([s0, s1, s2, s3]);
+            Ok(SocketAddr::V6(SocketAddrV6::new(
+                addr, port, flowinfo, scope_id,
+            )))
+        }
+        _ => Err(ParserError::ParseError),
+    }
+}
+
+impl private::TryParse<SocketAddr> for Parser<'_, '_> {
+    fn try_parse_impl(&self, name: &str) -> ParserResult<SocketAddr> {
+        let prop_slice = self.find_property(name)?;
+
+        match prop_slice.property.info {
+            PropertyInfo::Value {
+                in_type: TdhInType::InTypeBinary,
+                out_type: TdhOutType::OutTypeSocketAddress,
+                ..
+            } => parse_socket_addr(prop_slice.buffer),
+            _ => Err(ParserError::InvalidType),
+        }
+    }
+}
+
 impl private::TryParse<bool> for Parser<'_, '_> {
     fn try_parse_impl(&self, name: &str) -> ParserResult<bool> {
         let prop_slice = self.find_property(name)?;
@@ -749,7 +808,6 @@ impl private::TryParse<Vec<u8>> for Parser<'_, '_> {
     }
 }
 
-// TODO: Implement SocketAddress
 // TODO: Study if we can use primitive types for HexInt64, HexInt32 and Pointer
 
 #[cfg(test)]
@@ -1071,5 +1129,64 @@ mod test {
             parser.try_parse::<String>("CountedAnsi").unwrap(),
             "a\u{FFFD}bc"
         );
+    }
+
+    #[test]
+    fn test_socket_addr_ipv4_ipv6_and_error_cases() {
+        // SOCKADDR_IN: AF_INET (2), port 445 (0x01BD BE), 10.20.30.40, 8 zero bytes
+        let mut v4_buf = [0u8; 16];
+        v4_buf[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        v4_buf[2..4].copy_from_slice(&445u16.to_be_bytes());
+        v4_buf[4..8].copy_from_slice(&[10, 20, 30, 40]);
+
+        // SOCKADDR_IN6: AF_INET6 (23), port 3389 BE, flowinfo 0, fe80::1, scope_id 7 LE
+        let mut v6_buf = [0u8; 28];
+        v6_buf[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        v6_buf[2..4].copy_from_slice(&3389u16.to_be_bytes());
+        v6_buf[8..24].copy_from_slice(&Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).octets());
+        v6_buf[24..28].copy_from_slice(&7u32.to_le_bytes());
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&v4_buf);
+        data.extend_from_slice(&v6_buf);
+
+        let props = vec![
+            Property {
+                name: "AddrV4".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeBinary,
+                    out_type: TdhOutType::OutTypeSocketAddress,
+                    length: PropertyLength::Length(16),
+                },
+            },
+            Property {
+                name: "AddrV6".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeBinary,
+                    out_type: TdhOutType::OutTypeSocketAddress,
+                    length: PropertyLength::Length(28),
+                },
+            },
+        ];
+
+        let record = make_record(&data);
+        let parser = make_parser(&record, &props);
+
+        let parsed_v4: SocketAddr = parser.try_parse("AddrV4").unwrap();
+        assert_eq!(parsed_v4.to_string(), "10.20.30.40:445");
+        let parsed_v6: SocketAddr = parser.try_parse("AddrV6").unwrap();
+        assert_eq!(parsed_v6.to_string(), "[fe80::1%7]:3389");
+
+        // Truncated SOCKADDR_IN and unsupported AF_UNSPEC fail cleanly
+        assert!(matches!(
+            parse_socket_addr(&v4_buf[..8]),
+            Err(ParserError::LengthMismatch)
+        ));
+        assert!(matches!(
+            parse_socket_addr(&[0u8; 16]),
+            Err(ParserError::ParseError)
+        ));
     }
 }
