@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use windows::core::GUID;
+use windows::Win32::Foundation::ERROR_NOT_FOUND;
 
 use crate::native::etw_types::event_record::EventRecord;
 use crate::native::tdh;
@@ -20,6 +21,10 @@ pub enum SchemaError {
     ///
     /// [TdhNativeError]: tdh::TdhNativeError
     TdhNativeError(tdh::TdhNativeError),
+    /// A previous TDH lookup returned `ERROR_NOT_FOUND` and was served from cache.
+    ///
+    /// Cached misses do not expire on a timer and are only cleared via FIFO eviction.
+    CachedMissing,
 }
 
 impl From<tdh::TdhNativeError> for SchemaError {
@@ -73,6 +78,18 @@ impl SchemaKey {
             event_name: event.event_name(),
         }
     }
+}
+
+enum CacheEntry {
+    Found(Arc<Schema>),
+    Missing,
+}
+
+fn is_schema_not_found(err: &tdh::TdhNativeError) -> bool {
+    matches!(
+        err,
+        tdh::TdhNativeError::IoError(io) if io.raw_os_error() == Some(ERROR_NOT_FOUND.0 as i32)
+    )
 }
 
 /// Fixed-capacity FIFO cache preventing unbounded schema cache growth on dynamic event names.
@@ -135,7 +152,7 @@ impl<V> BoundedSchemaCache<V> {
 /// Credits: [KrabsETW::schema_locator](https://github.com/microsoft/krabsetw/blob/master/krabs/krabs/schema_locator.hpp).
 /// See also the code of `SchemaKey` for more info
 pub struct SchemaLocator {
-    schemas: Mutex<BoundedSchemaCache<Arc<Schema>>>,
+    schemas: Mutex<BoundedSchemaCache<CacheEntry>>,
 }
 
 impl Default for SchemaLocator {
@@ -181,13 +198,24 @@ impl SchemaLocator {
 
         let mut schemas = self.schemas.lock().unwrap();
         match schemas.get(&key) {
-            Some(s) => Ok(Arc::clone(s)),
-            None => {
-                let tei = TraceEventInfo::build_from_event(event)?;
-                let new_schema = Arc::from(Schema::new(tei));
-                schemas.insert(key, Arc::clone(&new_schema));
-                Ok(new_schema)
-            }
+            Some(CacheEntry::Found(s)) => Ok(Arc::clone(s)),
+            Some(CacheEntry::Missing) => Err(SchemaError::CachedMissing),
+            None => match TraceEventInfo::build_from_event(event) {
+                Ok(tei) => {
+                    let new_schema = Arc::from(Schema::new(tei));
+                    schemas.insert(key, CacheEntry::Found(Arc::clone(&new_schema)));
+                    Ok(new_schema)
+                }
+                Err(err) => {
+                    // Cache only ERROR_NOT_FOUND ("no schema registered") so transient TDH
+                    // errors (e.g. ERROR_WMI_SERVER_UNAVAILABLE, OOM, missing resource DLL)
+                    // are retried on subsequent events.
+                    if is_schema_not_found(&err) {
+                        schemas.insert(key, CacheEntry::Missing);
+                    }
+                    Err(SchemaError::TdhNativeError(err))
+                }
+            },
         }
     }
 }
@@ -222,5 +250,50 @@ mod test {
         assert!(cache.get(&k1).is_none());
         assert_eq!(cache.get(&k2), Some(&2));
         assert_eq!(cache.get(&k3), Some(&3));
+    }
+
+    #[test]
+    fn test_schema_locator_caches_only_not_found() {
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_WMI_SERVER_UNAVAILABLE};
+
+        assert!(is_schema_not_found(&tdh::TdhNativeError::IoError(
+            std::io::Error::from_raw_os_error(ERROR_NOT_FOUND.0 as i32)
+        )));
+        assert!(!is_schema_not_found(&tdh::TdhNativeError::AllocationError));
+        assert!(!is_schema_not_found(&tdh::TdhNativeError::IoError(
+            std::io::Error::from_raw_os_error(ERROR_WMI_SERVER_UNAVAILABLE.0 as i32)
+        )));
+        assert!(!is_schema_not_found(&tdh::TdhNativeError::IoError(
+            std::io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND.0 as i32)
+        )));
+
+        let locator = SchemaLocator::with_capacity(2);
+        let e1 = make_event_record(101);
+        let e2 = make_event_record(102);
+        let e3 = make_event_record(103);
+
+        // First lookup calls TDH and fails with ERROR_NOT_FOUND; second hits the negative cache.
+        assert!(matches!(
+            locator.event_schema(&e1),
+            Err(SchemaError::TdhNativeError(_))
+        ));
+        assert!(matches!(
+            locator.event_schema(&e1),
+            Err(SchemaError::CachedMissing)
+        ));
+
+        // Evicting e1 via two newer missing keys sends e1 back to TDH.
+        assert!(matches!(
+            locator.event_schema(&e2),
+            Err(SchemaError::TdhNativeError(_))
+        ));
+        assert!(matches!(
+            locator.event_schema(&e3),
+            Err(SchemaError::TdhNativeError(_))
+        ));
+        assert!(matches!(
+            locator.event_schema(&e1),
+            Err(SchemaError::TdhNativeError(_))
+        ));
     }
 }
