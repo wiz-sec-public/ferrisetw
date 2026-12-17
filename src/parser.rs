@@ -87,6 +87,8 @@ type ParserResult<T> = Result<T, ParserError>;
 /// This is useful because computing their offset can be costly
 struct CachedSlices<'schema, 'record> {
     slices: HashMap<String, PropertySlice<'schema, 'record>>,
+    /// Index of the next unparsed property in `Parser::properties`
+    next_property_idx: usize,
     /// The user buffer index we've cached up to
     last_cached_offset: usize,
 }
@@ -278,7 +280,9 @@ impl<'schema, 'record> Parser<'schema, 'record> {
 
                 Ok(tdh::property_size(self.record, &property.name)? as usize)
             }
-            PropertyInfo::Unsupported => Err(ParserError::InvalidType),
+            PropertyInfo::Unsupported => {
+                Ok(tdh::property_size(self.record, &property.name)? as usize)
+            }
         }
     }
 
@@ -290,8 +294,7 @@ impl<'schema, 'record> Parser<'schema, 'record> {
             return Ok(*p);
         }
 
-        let last_cached_property = cache.slices.len();
-        let properties_not_parsed_yet = match self.properties.get(last_cached_property..) {
+        let properties_not_parsed_yet = match self.properties.get(cache.next_property_idx..) {
             Some(s) => s,
             // If we've parsed every property already, that means no property matches this name
             None => return Err(ParserError::NotFound),
@@ -324,7 +327,9 @@ impl<'schema, 'record> Parser<'schema, 'record> {
             };
             cache
                 .slices
-                .insert(String::clone(&property.name), prop_slice);
+                .entry(String::clone(&property.name))
+                .or_insert(prop_slice);
+            cache.next_property_idx += 1;
             cache.last_cached_offset += prop_size;
 
             if property.name == name {
@@ -872,13 +877,15 @@ mod test {
         let parser = make_parser(&record, &props);
 
         assert_eq!(parser.try_parse::<u32>("Before").unwrap(), 42);
+        // On a synthetic unmanifested EVENT_RECORD, TdhGetPropertySize fails for the
+        // unsupported struct property instead of silently advancing past it.
         assert!(matches!(
             parser.try_parse::<Vec<u8>>("StructField"),
-            Err(ParserError::InvalidType)
+            Err(ParserError::TdhNativeError(_))
         ));
         assert!(matches!(
             parser.try_parse::<u32>("After"),
-            Err(ParserError::InvalidType)
+            Err(ParserError::TdhNativeError(_))
         ));
     }
 
@@ -1191,5 +1198,48 @@ mod test {
             parse_socket_addr(&[0u8; 16]),
             Err(ParserError::ParseError)
         ));
+    }
+
+    #[test]
+    fn test_duplicate_preceding_property_names_do_not_skew_offsets() {
+        // Two duplicate "Reserved" u32 fields followed by distinct TargetA (u32) and TargetB (u64)
+        let mut data = Vec::new();
+        data.extend_from_slice(&11u32.to_le_bytes());
+        data.extend_from_slice(&22u32.to_le_bytes());
+        data.extend_from_slice(&33u32.to_le_bytes());
+        data.extend_from_slice(&44u64.to_le_bytes());
+
+        let u32_prop = |name: &str| Property {
+            name: name.to_owned(),
+            flags: PropertyFlags::default(),
+            info: PropertyInfo::Value {
+                in_type: TdhInType::InTypeUInt32,
+                out_type: TdhOutType::OutTypeUInt32,
+                length: PropertyLength::Length(4),
+            },
+        };
+        let props = vec![
+            u32_prop("Reserved"),
+            u32_prop("Reserved"),
+            u32_prop("TargetA"),
+            Property {
+                name: "TargetB".to_owned(),
+                flags: PropertyFlags::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeUInt64,
+                    out_type: TdhOutType::OutTypeUInt64,
+                    length: PropertyLength::Length(8),
+                },
+            },
+        ];
+
+        let record = make_record(&data);
+        let parser = make_parser(&record, &props);
+
+        // First call caches both "Reserved" entries and stops at TargetA; second call must
+        // resume at index 3 (TargetB), not index 2 (TargetA) from slices.len() undercounting.
+        assert_eq!(parser.try_parse::<u32>("TargetA").unwrap(), 33);
+        assert_eq!(parser.try_parse::<u64>("TargetB").unwrap(), 44);
+        assert_eq!(parser.try_parse::<u32>("Reserved").unwrap(), 11);
     }
 }
